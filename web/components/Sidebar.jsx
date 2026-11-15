@@ -2,7 +2,12 @@
 
 // 왼쪽 패널 — 팀 구성, 역할 분담/Task 진행, 승인 현황, 파일 락
 import { agentColor } from '../lib/useAgency';
-import { Avatar, MODE_LABEL, StatusBadge } from './ui';
+import { Avatar, MODE_LABEL, StatusBadge, WorkspaceLocation } from './ui';
+
+function hhmm(ts) {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
 
 function Section({ title, aside, children }) {
   return (
@@ -33,7 +38,10 @@ export default function Sidebar({ agency, names }) {
   const { meta, state, plan, draftPlan, locks, live } = agency;
   const agents = meta?.agents || [];
   const liveByAgent = {};
-  for (const t of Object.values(live)) liveByAgent[t.agentId] = t;
+  for (const t of Object.values(live)) (liveByAgent[t.agentId] ||= []).push(t);
+  const now = Date.now();
+  const quota = (state?.quota || []).filter((q) => q.until > now);
+  const quotaOf = (command) => quota.find((q) => q.command === command);
   const shownPlan = plan || draftPlan;
   const tasks = plan ? state?.tasks?.length ? state.tasks : plan.tasks : draftPlan?.tasks || [];
   const doneCount = tasks.filter((t) => t.status === 'done').length;
@@ -46,13 +54,15 @@ export default function Sidebar({ agency, names }) {
       <Section title="팀" aside={meta?.permissionProfile === 'full' ? '권한: full' : '권한: safe'}>
         <ul className="space-y-2.5">
           {agents.map((a) => {
-            const turn = liveByAgent[a.id];
+            const turns = liveByAgent[a.id] || [];
+            const turn = turns[0];
             const role = shownPlan?.roles?.[a.id];
             const degraded = a.kind !== 'cli' || a.substitutedBy;
+            const limited = a.command ? quotaOf(a.command) : null;
             return (
               <li key={a.id} className={`flex gap-2.5 ${a.kind === 'none' ? 'opacity-45' : ''}`}>
                 <span style={{ color: agentColor(a.id) }}>
-                  <Avatar id={a.id} name={a.name} size={30} live={Boolean(turn)} />
+                  <Avatar id={a.id} name={a.name} size={30} live={turns.length > 0} />
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
@@ -61,15 +71,36 @@ export default function Sidebar({ agency, names }) {
                     </span>
                     <span
                       className={`rounded border px-1 text-[10px] ${degraded ? 'border-warn/40 text-warn' : 'border-line-strong text-ink-3'}`}
-                      title={a.note || `${a.vendor} · ${backendLabel(a)}`}
+                      title={[a.note || `${a.vendor} · ${backendLabel(a)}`, a.alternates?.length ? `백업 후보: ${a.alternates.join(', ')}` : ''].filter(Boolean).join('\n')}
                     >
                       {backendLabel(a)}
                     </span>
+                    {turns.length > 1 && (
+                      <span className="rounded bg-raised px-1 text-[10px] text-ink-2" title="동시에 열린 CLI 세션 수">
+                        세션 {turns.length}
+                      </span>
+                    )}
                   </div>
-                  {turn ? (
+                  {limited && (
+                    <p className="text-[11px] text-warn" title="이 CLI 가 사용 한도에 도달해, 그동안 다른 CLI 가 이 좌석의 턴을 대신 맡습니다">
+                      ⛽ 한도 도달 · {hhmm(limited.until)}
+                      {limited.exact ? '' : '(추정)'}까지 다른 CLI 가 백업
+                    </p>
+                  )}
+                  {turns.length > 1 ? (
+                    <ul className="text-xs text-ink-2">
+                      {turns.map((t) => (
+                        <li key={t.turnId} className="truncate">
+                          {t.session ? <span className="mr-1 font-mono text-[10px] text-ink-3">#{t.session}</span> : null}
+                          {MODE_LABEL[t.mode] || t.mode}
+                          {t.taskId ? ` · ${t.taskId}` : ''} 중…{t.via ? ` (${t.via})` : ''}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : turn ? (
                     <p className="truncate text-xs text-ink-2">
                       {MODE_LABEL[turn.mode] || turn.mode}
-                      {turn.taskId ? ` · ${turn.taskId}` : ''} 중…
+                      {turn.taskId ? ` · ${turn.taskId}` : ''} 중…{turn.via ? ` (${turn.via})` : ''}
                     </p>
                   ) : role ? (
                     <p className="line-clamp-2 text-xs text-ink-2" title={role}>
@@ -116,6 +147,7 @@ export default function Sidebar({ agency, names }) {
                     <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px]">
                       <span className="font-semibold" style={{ color: agentColor(t.owner) }}>
                         {names[t.owner] || t.owner}
+                        {t.status === 'running' && t.session && (meta?.limits?.sessionsPerAgent || 1) > 1 ? ` #${t.session}` : ''}
                       </span>
                       {t.files?.length > 0 && <span className="truncate font-mono text-ink-3">{t.files.join(', ')}</span>}
                     </p>
@@ -177,8 +209,9 @@ export default function Sidebar({ agency, names }) {
 
       {meta?.workspace && (
         <div className="mt-auto px-4 py-3">
-          <p className="text-[11px] text-ink-3">워크스페이스</p>
-          <p className="font-mono text-[11px] break-all text-ink-2">{meta.workspace}</p>
+          <p className="text-[11px] font-semibold text-ink-3">📁 작업 폴더 (결과물 저장 위치)</p>
+          <p className="mt-0.5 font-mono text-[11px] break-all text-ink-2 select-all">{meta.workspace}</p>
+          <WorkspaceLocation path={meta.workspace} fileManager={meta.fileManager} variant="inline" />
         </div>
       )}
     </aside>

@@ -9,8 +9,10 @@
     "maxRevisionLoops": 3,
     "turnTimeoutSec": 900,
     "maxContextChars": 24000,
-    "maxParallelTasks": 1,
-    "retries": 1
+    "maxParallelTasks": 4,
+    "sessionsPerAgent": 2,
+    "retries": 1,
+    "quotaCooldownMin": 30
   },
   "agents": {
     "gpt": {
@@ -19,7 +21,7 @@
           "command": "codex",
           "args": ["exec", "--skip-git-repo-check"],
           "profiles": {
-            "safe": ["--full-auto"],
+            "safe": ["--sandbox", "workspace-write"],
             "full": ["--dangerously-bypass-approvals-and-sandbox"]
           },
           "argsTail": ["-"],

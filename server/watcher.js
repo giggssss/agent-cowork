@@ -7,6 +7,9 @@ import { createTwoFilesPatch } from 'diff';
 import { AGENCY_DIR } from './paths.js';
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.next', '__pycache__', '.venv', 'venv', 'dist', 'build', '.cache']);
+// 운영체제·동기화 도구가 만드는 파일 (Finder 로 폴더를 열면 생기는 .DS_Store 등) — 산출물이 아니므로 무시
+const IGNORED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini', '.localized', 'Icon\r']);
+export const isJunkFile = (name) => IGNORED_FILES.has(name) || name.startsWith('._') || name.startsWith('~$');
 const MAX_TEXT_BYTES = 512 * 1024;
 const MAX_DIFF_CHARS = 30000;
 const MAX_TREE_ENTRIES = 3000;
@@ -65,6 +68,7 @@ export function listTree(workspace) {
         walk(path.join(dir, e.name), rel);
       } else if (e.isFile()) {
         if (rel.endsWith('.tmp') && relDir === AGENCY_DIR) continue;
+        if (isJunkFile(e.name)) continue;
         let size = 0;
         let mtime = 0;
         try {
@@ -102,6 +106,7 @@ export class WorkspaceWatcher extends EventEmitter {
     if (!rel) return false;
     const parts = rel.split('/');
     if (parts[0] === AGENCY_DIR) return true;
+    if (isJunkFile(parts[parts.length - 1])) return true;
     return parts.some((p) => IGNORED_DIRS.has(p));
   }
 

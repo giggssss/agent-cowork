@@ -3,7 +3,7 @@
 // 오른쪽 패널 — 워크스페이스 파일 트리/뷰어, 변경 내역(Diff), 최종 보고서
 import { useEffect, useMemo, useState } from 'react';
 import { agentColor, httpBase } from '../lib/useAgency';
-import { DiffView, Markdown, clock } from './ui';
+import { DiffView, Markdown, WorkspaceLocation, clock } from './ui';
 
 const TABS = [
   { id: 'files', label: '파일' },
@@ -174,7 +174,7 @@ function Changes({ changes, names, onOpenFile }) {
 }
 
 export default function FilePanel({ agency, names, tab, setTab, selected, setSelected }) {
-  const { tree, messages, report, state } = agency;
+  const { tree, messages, report, state, meta } = agency;
   const changes = useMemo(() => messages.filter((m) => m.kind === 'file'), [messages]);
   const recent = useMemo(() => {
     const map = {};
@@ -192,6 +192,7 @@ export default function FilePanel({ agency, names, tab, setTab, selected, setSel
 
   return (
     <aside className="flex h-full min-h-0 w-full flex-col bg-panel" aria-label="워크스페이스">
+      <WorkspaceLocation path={meta?.workspace} fileManager={meta?.fileManager} />
       <div role="tablist" aria-label="워크스페이스 보기" className="flex shrink-0 border-b border-line px-2">
         {TABS.map((t) => (
           <button

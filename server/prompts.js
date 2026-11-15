@@ -93,6 +93,17 @@ function planSection(plan, label = '합의된 역할 분담표 (.agency/plan.jso
   return `## ${label}\n${plan.summary ? `${plan.summary}\n\n` : ''}${roles ? `역할:\n${roles}\n\n` : ''}Task:\n${tasks}`;
 }
 
+/** 병렬 실행이 켜져 있으면, 분담표를 병렬 실행에 유리하게 짜도록 안내한다. */
+function parallelPlanningNote(limits) {
+  const tasks = Math.max(1, limits?.maxParallelTasks || 1);
+  const sessions = Math.max(1, limits?.sessionsPerAgent || 1);
+  if (tasks <= 1) return '';
+  return `
+- **병렬 실행:** Phase 2 에서는 대상 파일(\`files\`)이 서로 겹치지 않는 Task 들이 최대 ${tasks}개까지 동시에 실행됩니다.${
+    sessions > 1 ? ` 한 팀원이 여러 Task 를 맡으면 그 모델이 세션을 최대 ${sessions}개 열어 동시에 수행합니다.` : ''
+  } 서로 독립적인 작업은 파일이 겹치지 않게 나누고 \`files\` 를 정확히 적으세요. 앞선 결과물이 필요한 Task 는 \`dependsOn\` 으로 순서를 지정하세요. \`files\` 를 비우면 그 Task 는 워크스페이스 전체를 잠그고 단독으로 실행됩니다.`;
+}
+
 function modeInstruction(mode, meta, ctx) {
   const { agentic, profile, limits } = ctx;
   const editHow = agentic
@@ -116,7 +127,7 @@ function modeInstruction(mode, meta, ctx) {
 1. ${first}
 2. 이 과제의 성격에 비추어 **당신이 어느 파트를 맡는 것이 팀에 가장 유리한지** 스스로 평가하고, 근거와 함께 [TASK_CLAIM] 으로 선언하세요. 다른 팀원에게 더 맞는 일은 그 팀원에게 추천하세요. 역할은 미리 정해져 있지 않습니다.
 3. ${last}
-- 모든 Task 는 정확히 한 명의 owner 를 가져야 하고, 모든 팀원이 구현 또는 검증에 기여해야 합니다. 과제 규모에 맞게 Task 수를 정하세요 (보통 3~8개).
+- 모든 Task 는 정확히 한 명의 owner 를 가져야 하고, 모든 팀원이 구현 또는 검증에 기여해야 합니다. 과제 규모에 맞게 Task 수를 정하세요 (보통 3~8개).${parallelPlanningNote(limits)}
 - 이 단계에서는 파일을 만들거나 수정하지 마세요. 토론만 합니다.
 - 토론은 최대 ${limits.negotiationRounds}라운드로 강제 종료됩니다. 간결하고 결정적으로 말하세요.`;
       }
@@ -143,7 +154,11 @@ function modeInstruction(mode, meta, ctx) {
 규칙:
 - ${editHow}
 - 먼저 워크스페이스의 기존 파일(다른 팀원의 선행 산출물 포함)을 읽고 그것과 맞물리게 작업하세요.
-- 당신의 Task 범위만 작업하세요. 다른 팀원 담당 파일을 고쳐야 한다면 직접 고치지 말고 [CHAT] 으로 요청하세요.${meta.parallel ? '\n- 지금 다른 팀원이 동시에 작업 중입니다. 위 "대상 파일" 외의 파일은 수정하지 마세요 (파일 락).' : ''}
+- 당신의 Task 범위만 작업하세요. 다른 팀원 담당 파일을 고쳐야 한다면 직접 고치지 말고 [CHAT] 으로 요청하세요.${
+        meta.parallel
+          ? `\n- 지금 다른 팀원${meta.sessionsPerAgent > 1 ? `이나 당신의 다른 세션(이 호출은 세션 #${meta.session})` : ''}이 동시에 다른 Task 를 작업 중일 수 있습니다. 위 "대상 파일" 외의 파일은 수정하지 마세요 (파일 락).`
+          : ''
+      }
 - 실제로 동작하는 완성된 결과물을 만드세요. TODO 나 자리표시자를 남기지 마세요.${shellNote}
 - 끝나면 [CHAT] 으로 무엇을 만들었고 팀원이 알아야 할 점(인터페이스, 가정)을 3~6줄로 요약하고 \`[STATUS: DONE]\` 으로 마치세요.`;
     }
@@ -186,9 +201,11 @@ ${meta.feedback}
 export function buildPrompt(ctx) {
   const { agent, agentId, team, goal, plan, draftPlan, transcript, directives, mode, meta, snapshot } = ctx;
   const self = team.find((t) => t.id === agentId);
-  const substituteNote = self?.substitutedBy
-    ? `\n> 참고: \`${agentId}\` 전용 CLI 가 설치되어 있지 않아 당신이 이 좌석을 **대행**합니다. ${agent.name} 좌석의 관점(${agent.profile})을 대변하되, 다른 좌석과 독립적으로 판단하고 실제로 비판적인 검토를 하세요.\n`
-    : '';
+  const substituteNote = ctx.backup
+    ? `\n> 참고: ${ctx.backup.reason}해, 당신(${ctx.backup.by})이 이 좌석을 **임시로 이어받았습니다**. ${agent.name} 좌석의 관점(${agent.profile})과 맡은 작업을 그대로 이어서 수행하세요. 앞선 시도가 중간에 끊겼을 수 있으니 워크스페이스의 현재 파일 상태부터 확인하세요.\n`
+    : self?.substitutedBy
+      ? `\n> 참고: \`${agentId}\` 전용 CLI 가 설치되어 있지 않아 당신이 이 좌석을 **대행**합니다. ${agent.name} 좌석의 관점(${agent.profile})을 대변하되, 다른 좌석과 독립적으로 판단하고 실제로 비판적인 검토를 하세요.\n`
+      : '';
 
   const sections = [
     `당신은 멀티 LLM 협업 팀 「Trinity Agency」의 일원인 **${agent.name}** 입니다 (좌석 ID: \`${agentId}\`).

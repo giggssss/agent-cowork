@@ -51,7 +51,8 @@ async function runGoal(instance, goal = '테스트 목표') {
 
 test('전체 파이프라인: mock 3인 팀이 4단계를 거쳐 납품한다', async () => {
   const config = makeConfig();
-  const instance = await createApp(config, { backends: mockTeam(4), watch: true });
+  // 턴 간격을 파일 감시자의 쓰기 안정화 대기(100ms)보다 길게 둬야 생성·수정 이벤트가 하나로 합쳐지지 않는다
+  const instance = await createApp(config, { backends: mockTeam(150), watch: true });
   const events = [];
   instance.orchestrator.on('event', (e) => events.push(e));
   try {
@@ -438,6 +439,173 @@ test('파일 작성자 추정: 이벤트가 늦게 와도 수정 시각 기준�
     assert.equal(o.writerAt(2500), null); // 아무도 쓰지 않던 시각 → 사용자의 수동 편집 등
     o.writeIntervals.push({ agentId: 'gemini', start: 3200, end: 3800 });
     assert.equal(o.writerAt(3500), null); // 병렬로 둘이 쓰던 시각 → 단정하지 않는다
+  } finally {
+    await instance.close();
+  }
+});
+
+/** 다른 CLI 로 구분되도록 command 를 붙인 scripted 백엔드 */
+const scriptedCli = (command, fn, opts) => Object.assign(scripted(fn, opts), { command });
+
+test('사용 한도: 한도에 걸린 CLI 대신 다른 CLI 가 같은 턴을 즉시 이어받고, 재설정 전까지 계속 백업한다', async () => {
+  const config = makeConfig({ retries: 1 });
+  const plan = { tasks: [{ id: 'T1', title: '구현', owner: 'claude', files: ['app.txt'] }] };
+  const LIMIT = "claude 가 오류로 종료되었습니다 (exit 1)\nYou've hit your limit · resets 11:40pm (Asia/Seoul)";
+  const answer = (who) => (meta) => {
+    if (meta.mode === 'negotiate') return meta.round === 1 ? `[PLAN]\n${JSON.stringify(plan)}` : '[STATUS: AGREED]';
+    if (meta.mode === 'execute') return `[FILE_EDIT path="app.txt"]\nby ${who}\n[/FILE_EDIT]\n[STATUS: DONE]`;
+    if (meta.mode === 'review') return '[STATUS: APPROVED]';
+    return '[REPORT]\n끝';
+  };
+  const claudeCalls = [];
+  const claude = scriptedCli('claude', (meta) => {
+    claudeCalls.push(meta.mode);
+    if (meta.mode === 'execute') return { ok: false, text: '', error: LIMIT }; // 작업 도중 한도 도달
+    return answer('claude')(meta);
+  });
+  const gpt = scriptedCli('codex', answer('gpt'));
+  const gemini = scriptedCli('agy', answer('gemini'));
+  const instance = await createApp(config, { backends: { claude, gpt, gemini }, watch: false });
+  try {
+    const state = await runGoal(instance);
+    assert.equal(state.status, 'completed');
+    assert.equal(state.tasks[0].status, 'done'); // 실패로 끝나지 않고 백업이 완수
+    // 한도 오류는 재시도하지 않는다: claude 의 execute 호출은 정확히 1번
+    assert.equal(claudeCalls.filter((m) => m === 'execute').length, 1);
+    // 이후 claude 좌석의 턴(리뷰·보고서)은 한도가 풀릴 때까지 claude 를 다시 부르지 않는다
+    assert.ok(!claudeCalls.includes('review'));
+    // 다른 좌석의 CLI 는 발언 순서(gemini → claude → gpt)대로 고른다 → gemini(agy)가 백업
+    assert.equal(fs.readFileSync(path.join(config.workspace, 'app.txt'), 'utf8'), 'by gemini\n');
+
+    const msgs = instance.blackboard.messages;
+    const notice = msgs.find((m) => m.kind === 'system' && m.quota);
+    assert.match(notice.text, /Claude CLI\(claude\) 사용 한도 도달 — (?:\d+\/\d+ )?23:40까지 제외[\s\S]*Gemini CLI\(agy\)[\s\S]*이어받습니다/);
+    const done = msgs.find((m) => m.kind === 'agent' && m.mode === 'execute');
+    assert.equal(done.agent, 'claude'); // 좌석(역할)은 그대로 claude
+    assert.equal(done.backup, true);
+    assert.equal(done.via, 'Gemini CLI(agy)');
+    assert.ok(!msgs.some((m) => m.kind === 'system' && /Claude 호출 실패/.test(m.text))); // 일반 실패로 취급하지 않음
+    assert.deepEqual(state.quota.map((q) => q.command), ['claude']);
+    // 백업에게는 이어받은 상황을 알려 준다
+    const backupPrompt = gemini.calls.find((c) => c.meta.agentId === 'claude' && c.meta.mode === 'execute').prompt;
+    assert.match(backupPrompt, /사용 한도에 도달해, 당신\(Gemini CLI\(agy\)\)이 이 좌석을 \*\*임시로 이어받았습니다\*\*/);
+  } finally {
+    await instance.close();
+  }
+});
+
+test('사용 한도: 모든 CLI 가 한도면 턴을 건너뛰고 가장 빠른 재설정 시각을 알린다', async () => {
+  const config = makeConfig({ retries: 3 });
+  const limited = (command) => scriptedCli(command, () => ({ ok: false, text: '', error: 'Error: 429 Too Many Requests' }));
+  const backends = { claude: limited('claude'), gpt: limited('codex'), gemini: limited('agy') };
+  const instance = await createApp(config, { backends, watch: false });
+  try {
+    const state = await runGoal(instance);
+    assert.equal(state.status, 'failed'); // 리뷰 응답이 하나도 없어 실패
+    // 각 CLI 는 한 번씩만 호출되고(재시도 없음) 이후로는 호출되지 않는다
+    for (const b of Object.values(backends)) assert.equal(b.calls.length, 1);
+    assert.ok(instance.blackboard.messages.some((m) => m.kind === 'system' && /CLI 가 모두 사용 한도에 도달했습니다 \(가장 빠른 재설정 (?:\d+\/\d+ )?\d\d:\d\d\)/.test(m.text)));
+  } finally {
+    await instance.close();
+  }
+});
+
+test('다중 세션: 한 모델이 맡은 여러 Task 를 세션을 나눠 동시에 수행한다 (sessionsPerAgent 상한)', async () => {
+  const plan = {
+    tasks: [
+      { id: 'T1', title: 'a', owner: 'claude', files: ['a.txt'] },
+      { id: 'T2', title: 'b', owner: 'claude', files: ['b.txt'] },
+      { id: 'T3', title: 'c', owner: 'claude', files: ['c.txt'] },
+      { id: 'T4', title: 'd', owner: 'gpt', files: ['d.txt'] },
+    ],
+  };
+  const runOnce = async (sessionsPerAgent) => {
+    const config = makeConfig({ maxParallelTasks: 4, sessionsPerAgent });
+    const active = new Map(); // agentId -> 동시 실행 수
+    const peak = {};
+    const sessionsSeen = new Set();
+    const make = () =>
+      scripted(async (meta) => {
+        if (meta.mode === 'negotiate') return meta.round === 1 ? `[PLAN]\n${JSON.stringify(plan)}` : '[STATUS: AGREED]';
+        if (meta.mode === 'execute') {
+          const id = meta.agentId;
+          active.set(id, (active.get(id) || 0) + 1);
+          peak[id] = Math.max(peak[id] || 0, active.get(id));
+          if (id === 'claude') sessionsSeen.add(meta.session);
+          await new Promise((r) => setTimeout(r, 80));
+          active.set(id, active.get(id) - 1);
+          return `[FILE_EDIT path="${meta.task.files[0]}"]\n${meta.task.id}\n[/FILE_EDIT]\n[STATUS: DONE]`;
+        }
+        if (meta.mode === 'review') return '[STATUS: APPROVED]';
+        return '[REPORT]\n끝';
+      });
+    const instance = await createApp(config, { backends: { claude: make(), gpt: make(), gemini: make() }, watch: false });
+    try {
+      const state = await runGoal(instance);
+      assert.equal(state.status, 'completed');
+      assert.deepEqual(state.tasks.map((t) => t.status), ['done', 'done', 'done', 'done']);
+      for (const f of ['a', 'b', 'c', 'd']) assert.ok(fs.existsSync(path.join(config.workspace, `${f}.txt`)));
+      const execMsgs = instance.blackboard.messages.filter((m) => m.kind === 'agent' && m.mode === 'execute' && m.agent === 'claude');
+      return { peak, sessionsSeen, execMsgs };
+    } finally {
+      await instance.close();
+    }
+  };
+
+  const two = await runOnce(2);
+  assert.equal(two.peak.claude, 2); // Claude 가 세션 2개로 동시에 작업 (3개째는 대기)
+  assert.equal(two.peak.gpt, 1);
+  assert.deepEqual([...two.sessionsSeen].sort(), [1, 2]);
+  assert.ok(two.execMsgs.some((m) => m.session === 2)); // 채팅에 세션 번호가 남는다
+
+  const one = await runOnce(1);
+  assert.equal(one.peak.claude, 1); // 세션 1개면 한 모델의 Task 는 순차 실행
+  assert.ok(one.execMsgs.every((m) => m.session === undefined));
+});
+
+test('작업 폴더: 발주·납품 메시지와 보고서에 경로·산출물을 남기고, 폴더 열기 API 는 워크스페이스 안만 연다', async () => {
+  const config = makeConfig();
+  const opened = [];
+  const instance = await createApp(config, {
+    backends: mockTeam(0),
+    watch: false,
+    openFolder: async (dir) => opened.push(dir),
+  });
+  await instance.listen();
+  const base = `http://127.0.0.1:${instance.server.address().port}`;
+  const post = (body) =>
+    fetch(`${base}/api/open-folder`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    fs.writeFileSync(path.join(config.workspace, '.DS_Store'), 'x'); // Finder 로 폴더를 열면 생기는 파일은 산출물이 아니다
+    await runGoal(instance, '폴더 확인');
+    const msgs = instance.blackboard.messages;
+    const start = msgs.find((m) => m.kind === 'system' && /발주 접수/.test(m.text));
+    assert.equal(start.workspace, config.workspace);
+    assert.ok(start.text.includes(`📁 작업 폴더: \`${config.workspace}\``));
+    const final = msgs.find((m) => m.final);
+    assert.equal(final.workspace, config.workspace);
+    assert.match(final.text, /결과물 위치[\s\S]*- `index\.html`/);
+    const report = fs.readFileSync(path.join(config.workspace, '.agency', 'report.md'), 'utf8');
+    assert.match(report, /\*\*작업 폴더:\*\*[\s\S]*## 산출물[\s\S]*- `DESIGN\.md`/);
+    assert.ok(!report.includes('.DS_Store'));
+    assert.ok(!final.text.includes('.DS_Store'));
+
+    const snap = await (await fetch(`${base}/api/snapshot`)).json();
+    assert.equal(snap.meta.workspace, config.workspace);
+    assert.ok(snap.meta.fileManager);
+
+    assert.equal((await post({})).status, 200);
+    assert.equal((await post({ path: 'index.html' })).status, 200); // 파일이면 그 파일이 있는 폴더
+    assert.equal((await post({ path: '../../etc' })).status, 400);
+    assert.equal((await post({ path: 'nope/dir' })).status, 404);
+    assert.deepEqual(opened, [config.workspace, config.workspace]);
+    const cross = await fetch(`${base}/api/open-folder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: '{}',
+    });
+    assert.equal(cross.status, 403);
+    assert.equal(opened.length, 2);
   } finally {
     await instance.close();
   }

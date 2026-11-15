@@ -20,6 +20,14 @@ npm start         # http://localhost:4317
 
 CLI 없이 화면과 흐름만 먼저 보고 싶다면 `npm run demo` (스크립트된 mock 에이전트, 실제 LLM 아님).
 
+### 결과물은 어디에 생기나요? — 작업 폴더
+
+에이전트가 만든 파일은 모두 **작업 폴더**에 저장됩니다. 기본값은 프로젝트 안의 `./workspace/` 이고, `--workspace <경로>` 로 바꿀 수 있습니다.
+
+- 서버를 시작하면 터미널에 `작업 폴더 /절대/경로` 가 표시됩니다 (`npm run doctor` 에도 나옵니다).
+- 웹 UI 상단의 **📁 작업 폴더 열기** 버튼, 오른쪽 패널 맨 위의 경로 줄(**경로 복사** · **Finder에서 열기**), 왼쪽 패널 맨 아래에서 언제든 확인할 수 있습니다.
+- 발주 접수 메시지와 납품 완료 메시지에 폴더 경로와 산출물 목록이 함께 남고, `.agency/report.md` 보고서에도 **작업 폴더**·**산출물** 항목이 들어갑니다.
+
 ### 필요한 것
 
 - Node.js 20 이상
@@ -49,14 +57,32 @@ Gemini 좌석은 `gemini` 가 없으면 `agy` 를 사용합니다. `agy` 는 여
 
 ```
 /goal ─▶ Phase 1 역할 분담 ─▶ Phase 2 실무 수행 ─▶ Phase 3 교차 검증 ─▶ Phase 4 최종 납품
-          토론 ≤ 2라운드        턴제 + 파일 락       리뷰 ⇄ 수정 ≤ 3회      report.md
+          토론 ≤ 2라운드        병렬 + 파일 락       리뷰 ⇄ 수정 ≤ 3회      report.md
           → plan.json           → workspace/         만장일치 or 2/3 다수결
 ```
 
 1. **Phase 1 — 역량 평가 및 자율 역할 분담.** 역할은 하드코딩되어 있지 않습니다. 각 에이전트가 목표를 분석해 자신이 맡을 파트를 `[TASK_CLAIM]` 으로 선언하고 `[PLAN]`(JSON) 으로 분담표를 제안합니다. 토론은 **최대 2라운드(3명 × 2 = 6회 발언)** 로 강제 종료되며, 전원이 `[STATUS: AGREED]` 하면 더 일찍 끝납니다. 유효한 분담표가 끝내 안 나오면 정리 턴 → 기본 분담안 순으로 수렴시킵니다. 결과는 `.agency/plan.json`.
-2. **Phase 2 — 실무 수행.** 분담표의 Task 를 의존 순서대로 담당 에이전트가 실행합니다. 에이전트형 CLI 는 자신의 도구로 워크스페이스 파일을 직접 만들고, 텍스트 전용 CLI 는 `[FILE_EDIT]` 블록을 내면 오케스트레이터가 대신 기록합니다. 파일 감시자가 변경을 감지해 Diff 를 채팅과 코드 뷰어에 실시간으로 띄웁니다.
+2. **Phase 2 — 실무 수행.** 분담표의 Task 를 의존 순서대로 담당 에이전트가 실행합니다. 대상 파일이 겹치지 않는 Task 는 동시에 돌고, 한 모델이 여러 Task 를 맡았으면 **세션을 여러 개 열어 병렬로** 수행합니다(아래 참조). 에이전트형 CLI 는 자신의 도구로 워크스페이스 파일을 직접 만들고, 텍스트 전용 CLI 는 `[FILE_EDIT]` 블록을 내면 오케스트레이터가 대신 기록합니다. 파일 감시자가 변경을 감지해 Diff 를 채팅과 코드 뷰어에 실시간으로 띄웁니다.
 3. **Phase 3 — 상호 리뷰 및 보완.** 세 에이전트가 차례로 결과물을 검증하고 `[STATUS: APPROVED]` 또는 `[STATUS: CHANGES_REQUESTED]` 를 냅니다. 수정 요청이 있으면 `@멘션` 된 담당자가 파일을 패치하고 다시 리뷰합니다. **전원 승인**이면 즉시 통과, **수정 루프 3회** 후에는 **2/3 다수결**로 완료 처리하며, 그래도 미달이면 "미합의 종료" 로 명시합니다.
 4. **Phase 4 — 최종 납품.** 합의 결과·역할 분담·실행 방법을 담은 최종 보고서가 `.agency/report.md` 와 UI 의 **보고서** 탭에 출력됩니다.
+
+### 병렬 실행 — 한 모델의 다중 세션
+
+Phase 2 에서는 `limits.maxParallelTasks`(기본 4)개까지 Task 를 동시에 실행합니다. 같은 모델이 맡은 Task 라도 `limits.sessionsPerAgent`(기본 2)개까지 **별도의 CLI 프로세스(세션)** 로 동시에 수행합니다. 채팅과 왼쪽 패널에는 `Claude #1`, `Claude #2` 처럼 세션 번호가 표시됩니다.
+
+- 동시에 도는 Task 끼리는 분담표의 `files` 가 겹치지 않아야 합니다. 겹치면 파일 락이 풀릴 때까지 기다립니다.
+- `files` 가 비어 있는 Task 는 워크스페이스 전체를 잠그고 단독으로 실행됩니다.
+- 역할 분담 단계에서 에이전트에게 이 규칙을 알려 주므로, 독립적인 작업은 파일을 나눠 병렬 실행되도록 분담표를 짭니다.
+- 완전 턴제로 돌리려면 `maxParallelTasks: 1`, 모델당 한 세션만 쓰려면 `sessionsPerAgent: 1` 로 설정하세요.
+
+### 사용 한도 도달 시 자동 백업
+
+CLI 가 구독·요금제의 **사용 한도**("You've hit your limit", `429 Too Many Requests`, `RESOURCE_EXHAUSTED`, `insufficient_quota` 등)로 실패하면, 재시도하지 않고 **같은 턴을 다른 CLI 가 즉시 이어받습니다.**
+
+1. 백업 순서는 ① 같은 좌석에 설치된 다른 후보 CLI(예: Gemini 좌석의 `gemini` → `agy`) → ② 다른 좌석의 CLI(발언 순서대로)입니다.
+2. 한도에 걸린 CLI 는 오류 문구의 재설정 시각(예: `resets 11:40pm`, `try again in 25 minutes`)까지 제외됩니다. 시각을 읽지 못하면 `limits.quotaCooldownMin`(기본 30분) 동안 제외합니다. 그동안 그 좌석의 턴은 계속 백업 CLI 가 맡고, 시각이 지나면 원래 CLI 로 돌아갑니다.
+3. 좌석(역할)은 그대로 유지되고, 채팅에는 `⛽ Gemini CLI(agy) 백업` 처럼 누가 이어받았는지 표시됩니다. 왼쪽 팀 패널에는 한도가 풀리는 시각이 나옵니다.
+4. 모든 CLI 가 한도에 걸리면 그 턴은 건너뛰고, 가장 빠른 재설정 시각을 채팅에 알립니다.
 
 ### 공유 메모리 (Blackboard)
 
@@ -88,9 +114,10 @@ CLI 마다 다른 출력(ANSI 색상, 스피너, 진행 표시줄)은 파서가 
 
 ## 안전장치
 
-- **권한 프로필.** 기본값 `safe` 는 CLI 가 워크스페이스 안에서 파일을 읽고 쓰는 것만 자동 승인합니다(`claude --permission-mode acceptEdits`, `codex --full-auto`, `gemini --approval-mode auto_edit`). 에이전트가 테스트·빌드 같은 **셸 명령까지 직접 실행**하게 하려면 `npm start -- --full-access` 로 `full` 프로필을 켭니다. 이 경우 `--dangerously-skip-permissions` 등 확인 생략 플래그가 붙어 **에이전트가 여러분의 계정 권한으로 임의 명령을 실행할 수 있으므로**, 신뢰할 수 있는 목표에만, 가급적 격리된 환경(VM·컨테이너)에서 사용하세요.
+- **권한 프로필.** 기본값 `safe` 는 CLI 가 워크스페이스 안에서 파일을 읽고 쓰는 것만 자동 승인합니다(`claude --permission-mode acceptEdits`, `codex --sandbox workspace-write`, `gemini --approval-mode auto_edit`). 에이전트가 테스트·빌드 같은 **셸 명령까지 직접 실행**하게 하려면 `npm start -- --full-access` 로 `full` 프로필을 켭니다. 이 경우 `--dangerously-skip-permissions` 등 확인 생략 플래그가 붙어 **에이전트가 여러분의 계정 권한으로 임의 명령을 실행할 수 있으므로**, 신뢰할 수 있는 목표에만, 가급적 격리된 환경(VM·컨테이너)에서 사용하세요.
 - **샌드박스.** CLI 는 워크스페이스를 작업 디렉토리로 실행되고, 오케스트레이터가 기록하는 `[FILE_EDIT]` 와 파일 조회 API 는 워크스페이스 밖·`.agency/`·`.git/` 경로를 거부합니다. 다만 `full` 프로필에서 CLI 가 자체 도구로 하는 행동까지 OS 수준에서 막지는 못합니다 — 그 경계는 각 CLI 의 샌드박스와 프롬프트 지시에 의존합니다.
-- **파일 락 & 턴제.** 토론·리뷰 단계에서는 파일 쓰기가 무시되고, 작업 단계에서는 기본적으로 한 번에 한 에이전트만 워크스페이스를 수정합니다(`.agency/locks/` 에 락 파일). `limits.maxParallelTasks` 를 2 이상으로 올리면 분담표의 `files` 가 겹치지 않는 Task 만 병렬 실행합니다.
+- **파일 락.** 토론·리뷰 단계에서는 파일 쓰기가 무시되고, 작업 단계에서는 분담표의 `files` 단위로 락을 걸어(`.agency/locks/`) 같은 파일을 두 세션이 동시에 수정하지 못하게 합니다. 대상 파일이 없는 Task 와 Phase 3 의 수정 턴은 워크스페이스 전체 락으로 단독 실행합니다. 에이전트형 CLI 가 자체 도구로 하는 쓰기까지 락이 강제하지는 못하므로, 대상 파일 밖은 수정하지 말라는 지시를 프롬프트로 함께 줍니다.
+- **한글 경로.** Google Drive 같은 동기화 폴더는 한글 경로를 NFD(자모 분리형)로 돌려줘 CLI 의 권한 검사가 워크스페이스 안의 파일을 "밖"으로 오판할 수 있습니다. 이를 막기 위해 `addDirFlag` 가 있는 CLI(`claude`, `agy`)에는 작업 폴더를 NFC·NFD 두 형태로 추가 허용합니다.
 - **무한 루프 방지.** 토론 라운드·수정 루프·턴당 제한 시간(기본 15분)이 모두 상한을 가집니다.
 - **로컬 전용.** 서버는 `127.0.0.1` 에만 바인딩하고, 브라우저의 교차 출처 요청(Origin 이 localhost 가 아닌 요청, JSON 이 아닌 POST)을 거부합니다.
 
@@ -109,8 +136,11 @@ CLI 마다 다른 출력(ANSI 색상, 스피너, 진행 표시줄)은 파서가 
 | `limits.maxRevisionLoops` | `3` | 리뷰 → 수정 최대 반복 |
 | `limits.turnTimeoutSec` | `900` | CLI 1회 호출 제한 시간 |
 | `limits.maxContextChars` | `24000` | 프롬프트에 주입하는 최근 대화 길이 |
-| `limits.maxParallelTasks` | `1` | 1 = 완전 턴제 |
-| `agents.<id>.candidates` | — | 좌석별 CLI 후보 목록. 앞에서부터 PATH 에 있는 첫 번째를 사용 |
+| `limits.maxParallelTasks` | `4` | Phase 2 동시 실행 Task 수. 1 = 완전 턴제 |
+| `limits.sessionsPerAgent` | `2` | 한 모델이 동시에 여는 CLI 세션 수 |
+| `limits.retries` | `1` | 일반 실패 시 재시도 횟수 (한도 도달은 재시도 대신 즉시 백업) |
+| `limits.quotaCooldownMin` | `30` | 한도 재설정 시각을 모를 때 그 CLI 를 제외하는 시간(분) |
+| `agents.<id>.candidates` | — | 좌석별 CLI 후보 목록. 앞에서부터 PATH 에 있는 첫 번째를 사용하고, 나머지 설치된 후보는 한도 백업용 |
 
 CLI 후보 한 항목의 형식:
 
@@ -118,8 +148,9 @@ CLI 후보 한 항목의 형식:
 {
   "command": "codex",                       // PATH 에서 찾을 실행 파일
   "args": ["exec", "--skip-git-repo-check"],
-  "profiles": { "safe": ["--full-auto"], "full": ["--dangerously-bypass-approvals-and-sandbox"] },
-  "argsTail": ["-"],                        // 프로필 플래그 뒤에 붙는 인자
+  "profiles": { "safe": ["--sandbox", "workspace-write"], "full": ["--dangerously-bypass-approvals-and-sandbox"] },
+  "argsTail": ["-"],                        // 항상 맨 뒤에 붙는 인자 (위치 인자)
+  "addDirFlag": "--add-dir",                // (선택) 작업 폴더를 추가 허용하는 플래그 — 한글 경로 대응
   "prompt": "stdin",                        // 프롬프트 전달 방식 (stdin 권장)
   "parser": "text",                         // text | claude-stream-json
   "agentic": true                           // false 면 [FILE_EDIT] 블록으로만 파일 수정
@@ -136,6 +167,7 @@ server/
   app.js           HTTP API + WebSocket + 정적 UI 서빙
   orchestrator.js  4단계 상태 머신, 발언권 중재, 합의 프로토콜
   cli.js           CLI 래퍼 (비대화형 실행, 스트리밍, 타임아웃/중단, 좌석 배정)
+  quota.js         사용 한도 감지, 재설정 시각 파싱, 한도 도달 CLI 관리
   protocol.js      ANSI 제거, 구조화 블록 파서, PLAN 정규화
   prompts.js       공유 컨텍스트 + 단계별 지시문 조립
   blackboard.js    .agency/ 읽기·쓰기
@@ -161,5 +193,5 @@ npm run build        # UI 정적 빌드
 ## 알아 둘 점
 
 - 한 서버는 한 번에 하나의 `/goal` 만 실행합니다. 서버가 실행 도중 재시작되면 대화 기록과 파일은 남지만 그 실행은 "중단됨" 으로 표시되며 이어서 재개하지는 않습니다 — 같은 워크스페이스에 `/goal` 을 다시 발주하면 기존 파일 위에서 작업합니다.
-- 턴마다 CLI 를 새로 호출하므로 각 구독/요금제의 사용량을 소모합니다. 작은 과제도 보통 12~20회 호출이 필요합니다.
+- 턴마다 CLI 를 새로 호출하므로 각 구독/요금제의 사용량을 소모합니다. 작은 과제도 보통 12~20회 호출이 필요하고, 다중 세션을 쓰면 짧은 시간에 더 많이 소모합니다. 한도에 걸리면 다른 CLI 가 이어받지만, 백업 CLI 는 그 좌석 고유의 모델이 아니라는 점에 유의하세요.
 - 대행 모드에서는 같은 모델이 여러 좌석을 맡으므로, 서로 다른 모델의 강점을 결합하는 효과는 없습니다(독립된 호출 간의 교차 검증 효과만 있습니다).

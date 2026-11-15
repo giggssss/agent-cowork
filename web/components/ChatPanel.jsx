@@ -3,7 +3,28 @@
 // 실시간 협업 채팅방 — 에이전트 발언, 스트리밍 중인 턴, 파일 변경, 입력창
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { agentColor } from '../lib/useAgency';
-import { Avatar, DiffView, Elapsed, Markdown, MODE_LABEL, StatusBadge, clock } from './ui';
+import { Avatar, DiffView, Elapsed, Markdown, MODE_LABEL, StatusBadge, WorkspaceLocation, clock } from './ui';
+
+/** 대행/백업/세션 표시 배지 */
+function BackendBadges({ via, backup, session }) {
+  return (
+    <>
+      {session && (
+        <span className="rounded border border-line-strong px-1 font-mono text-[10px] text-ink-2" title={`이 모델의 병렬 세션 #${session}`}>
+          #{session}
+        </span>
+      )}
+      {via && (
+        <span
+          className={`rounded border px-1 text-[10px] ${backup ? 'border-warn/50 text-warn' : 'border-line-strong text-ink-3'}`}
+          title={backup ? '이 좌석의 CLI 가 사용 한도에 도달해 다른 CLI 가 이어받았습니다' : '전용 CLI 가 없어 다른 백엔드가 이 좌석을 맡고 있습니다'}
+        >
+          {backup ? `⛽ ${via} 백업` : via === 'mock' ? 'mock' : `${via} 대행`}
+        </span>
+      )}
+    </>
+  );
+}
 
 const EXAMPLES = [
   '반응형 포모도로 타이머 웹앱 만들어줘',
@@ -103,11 +124,7 @@ function AgentMessage({ msg, names, onOpenFile }) {
           <span className="font-semibold" style={{ color }}>
             {names[msg.agent] || msg.agent}
           </span>
-          {msg.via && (
-            <span className="rounded border border-line-strong px-1 text-[10px] text-ink-3" title="전용 CLI 가 없어 다른 백엔드가 이 좌석을 맡고 있습니다">
-              {msg.via === 'mock' ? 'mock' : `${msg.via} 대행`}
-            </span>
-          )}
+          <BackendBadges via={msg.via} backup={msg.backup} session={msg.session} />
           <span className="text-[11px] text-ink-3">
             {MODE_LABEL[msg.mode] || msg.mode}
             {msg.taskId ? ` · ${msg.taskId}` : ''}
@@ -169,7 +186,7 @@ function FileMessage({ msg, names, onOpenFile }) {
   );
 }
 
-function SystemMessage({ msg }) {
+function SystemMessage({ msg, meta }) {
   if (msg.divider) {
     return (
       <div className="flex items-center gap-3 px-4 py-3" role="separator">
@@ -180,14 +197,22 @@ function SystemMessage({ msg }) {
     );
   }
   const bad = msg.level === 'error';
+  const warn = msg.level === 'warn';
   return (
     <div className="px-4 py-1.5 pl-[60px]">
       <div
         className={`rounded-lg border px-3 py-2 text-[13px] ${
-          bad ? 'border-bad/30 bg-bad/5' : msg.final || msg.planFinal ? 'border-ok/30 bg-ok/5' : 'border-line bg-panel text-ink-2'
+          bad
+            ? 'border-bad/30 bg-bad/5'
+            : warn
+              ? 'border-warn/40 bg-warn/5'
+              : msg.final || msg.planFinal
+                ? 'border-ok/30 bg-ok/5'
+                : 'border-line bg-panel text-ink-2'
         }`}
       >
         <Markdown>{msg.text}</Markdown>
+        {msg.workspace && <WorkspaceLocation path={msg.workspace} fileManager={meta?.fileManager} variant="inline" />}
       </div>
     </div>
   );
@@ -227,6 +252,7 @@ function LiveTurn({ turn, names }) {
           <span className="font-semibold" style={{ color }}>
             {names[turn.agentId] || turn.agentId}
           </span>
+          <BackendBadges via={turn.via} backup={Boolean(turn.via)} session={turn.session} />
           <span className="text-[11px] text-ink-2">
             {MODE_LABEL[turn.mode] || turn.mode}
             {turn.taskId ? ` · ${turn.taskId}` : ''} 중… <Elapsed since={turn.startedAt} />
@@ -384,7 +410,7 @@ export default function ChatPanel({ agency, names, onOpenFile }) {
               if (m.kind === 'agent') return <AgentMessage key={m.id} msg={m} names={names} onOpenFile={onOpenFile} />;
               if (m.kind === 'file') return <FileMessage key={m.id} msg={m} names={names} onOpenFile={onOpenFile} />;
               if (m.kind === 'user') return <UserMessage key={m.id} msg={m} />;
-              return <SystemMessage key={m.id} msg={m} />;
+              return <SystemMessage key={m.id} msg={m} meta={meta} />;
             })}
             {liveTurns.map((t) => (
               <LiveTurn key={t.turnId} turn={t} names={names} />

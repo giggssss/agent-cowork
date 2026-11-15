@@ -22,7 +22,8 @@ try {
 const url = `http://${config.host === '127.0.0.1' ? 'localhost' : config.host}:${address.port}`;
 console.log(`\n  Trinity Agency — 멀티 LLM 자율 협업 플랫폼`);
 console.log(`  웹 UI        ${url}`);
-console.log(`  워크스페이스 ${config.workspace}`);
+  console.log(`  작업 폴더    ${config.workspace}   ← 에이전트가 만든 결과물이 여기에 저장됩니다`);
+  console.log(`  동시 실행    Task 최대 ${config.limits.maxParallelTasks}개 · 모델당 세션 최대 ${config.limits.sessionsPerAgent}개`);
 console.log(`  권한 프로필  ${config.permissionProfile}${config.permissionProfile === 'full' ? '  ⚠ 에이전트가 확인 없이 명령을 실행합니다' : ''}`);
 console.log(`  팀 구성`);
 for (const a of instance.agentsInfo()) {

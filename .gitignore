@@ -10,3 +10,8 @@ workspace/*
 # 로컬 설정
 agency.config.json
 *.log
+
+# OS 가 만드는 파일
+.DS_Store
+Thumbs.db
+desktop.ini

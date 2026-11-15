@@ -4,7 +4,92 @@
 import { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { AGENT_STYLE, agentColor } from '../lib/useAgency';
+import { AGENT_STYLE, agentColor, httpBase } from '../lib/useAgency';
+
+/** 작업 폴더를 Finder·탐색기로 연다. 실패하면 오류 문구를 돌려준다. */
+export async function openWorkspaceFolder(relPath = '') {
+  try {
+    const r = await fetch(`${httpBase()}/api/open-folder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(relPath ? { path: relPath } : {}),
+    });
+    const data = await r.json().catch(() => ({}));
+    return r.ok ? null : data.error || '폴더를 열 수 없습니다';
+  } catch {
+    return '서버에 연결할 수 없습니다';
+  }
+}
+
+/** 경로 끝부분만 보이게 줄인다 (앞쪽 생략) */
+function tailPath(p, keep = 3) {
+  const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+  return parts.length <= keep ? p : `…/${parts.slice(-keep).join('/')}`;
+}
+
+/**
+ * 작업 폴더 위치 표시 + 경로 복사 + Finder/탐색기로 열기.
+ * variant: 'bar'(패널 상단 한 줄) | 'compact'(헤더용 버튼) | 'inline'(메시지 안)
+ */
+export function WorkspaceLocation({ path: dir, fileManager = 'Finder', variant = 'bar' }) {
+  const [note, setNote] = useState(null);
+  useEffect(() => {
+    if (!note) return undefined;
+    const t = setTimeout(() => setNote(null), 2500);
+    return () => clearTimeout(t);
+  }, [note]);
+  if (!dir) return null;
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(dir);
+      setNote({ ok: true, text: '경로를 복사했습니다' });
+    } catch {
+      setNote({ ok: false, text: '복사하지 못했습니다 — 경로를 직접 선택해 복사하세요' });
+    }
+  };
+  const open = async () => {
+    const err = await openWorkspaceFolder();
+    setNote(err ? { ok: false, text: err } : { ok: true, text: `${fileManager}에서 열었습니다` });
+  };
+  const btn = 'shrink-0 rounded-md border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-hover hover:text-ink';
+  const toast = note && (
+    <span role="status" className={`text-[11px] ${note.ok ? 'text-ok' : 'text-bad'}`}>
+      {note.text}
+    </span>
+  );
+
+  if (variant === 'compact') {
+    return (
+      <span className="flex items-center gap-1.5">
+        <button type="button" onClick={open} className={btn} title={`작업 폴더: ${dir}\n클릭하면 ${fileManager}에서 엽니다`}>
+          <span aria-hidden="true">📁 </span>작업 폴더 열기
+        </button>
+        {toast}
+      </span>
+    );
+  }
+
+  return (
+    <div className={variant === 'inline' ? 'mt-2 flex flex-wrap items-center gap-1.5' : 'flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-raised/40 px-3 py-2'}>
+      {variant === 'bar' && (
+        <span className="text-[11px] font-semibold text-ink-3" aria-hidden="true">
+          📁 작업 폴더
+        </span>
+      )}
+      <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-2 select-all" title={dir}>
+        {variant === 'bar' ? tailPath(dir) : dir}
+      </code>
+      <button type="button" onClick={copy} className={btn}>
+        경로 복사
+      </button>
+      <button type="button" onClick={open} className={btn}>
+        {fileManager}에서 열기
+      </button>
+      {toast && <span className="basis-full">{toast}</span>}
+    </div>
+  );
+}
 
 const mdComponents = {
   table: (props) => (

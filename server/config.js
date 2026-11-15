@@ -28,8 +28,14 @@ export const DEFAULT_CONFIG = {
     maxRevisionLoops: 3, // 리뷰 → 수정 루프 최대 횟수
     turnTimeoutSec: 900, // CLI 1회 호출 제한 시간
     maxContextChars: 24000, // 프롬프트에 주입하는 최근 대화 최대 길이
-    maxParallelTasks: 1, // 1 = 완전 턴제. 2 이상이면 파일 락이 겹치지 않는 Task 를 병렬 실행
-    retries: 1, // CLI 호출 실패 시 재시도 횟수
+    // Phase 2 동시 실행 Task 수. 1 = 완전 턴제. 2 이상이면 대상 파일이 겹치지 않는 Task 를 병렬 실행
+    maxParallelTasks: 4,
+    // 한 모델(좌석)이 동시에 여는 CLI 세션 수. 2 이상이면 한 에이전트가 맡은 여러 Task 를
+    // 별도 프로세스로 동시에 수행한다 (예: "Claude #1", "Claude #2").
+    sessionsPerAgent: 2,
+    retries: 1, // CLI 호출 실패 시 재시도 횟수 (사용 한도 도달은 재시도 대신 다른 CLI 로 즉시 넘긴다)
+    // 사용 한도 도달 시 오류 문구에서 재설정 시각을 못 읽으면, 이 시간(분) 동안 그 CLI 를 제외한다
+    quotaCooldownMin: 30,
   },
 
   agents: {
@@ -45,6 +51,8 @@ export const DEFAULT_CONFIG = {
             safe: ['--permission-mode', 'acceptEdits'],
             full: ['--dangerously-skip-permissions'],
           },
+          // 워크스페이스 경로를 NFC·NFD 두 형태로 추가 허용 (한글 경로가 든 동기화 폴더의 권한 오판 방지)
+          addDirFlag: '--add-dir',
           prompt: 'stdin',
           parser: 'claude-stream-json',
           agentic: true,
@@ -60,7 +68,7 @@ export const DEFAULT_CONFIG = {
           command: 'codex',
           args: ['exec', '--skip-git-repo-check'],
           profiles: {
-            safe: ['--full-auto'],
+            safe: ['--sandbox', 'workspace-write'],
             full: ['--dangerously-bypass-approvals-and-sandbox'],
           },
           argsTail: ['-'], // stdin 에서 프롬프트를 읽는다
@@ -99,6 +107,7 @@ export const DEFAULT_CONFIG = {
             safe: ['--mode', 'accept-edits'],
             full: ['--dangerously-skip-permissions'],
           },
+          addDirFlag: '--add-dir',
           prompt: 'arg',
           parser: 'text',
           agentic: true,

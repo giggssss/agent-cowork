@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 import { ROOT } from './config.js';
@@ -29,7 +30,23 @@ export function isAllowedOrigin(origin) {
   }
 }
 
-export async function createApp(config, { backends: injected, watch = true } = {}) {
+/** 운영체제 파일 관리자(Finder/탐색기/xdg-open)로 폴더를 연다. 셸을 거치지 않고 인자 배열로 실행한다. */
+export function openInFileManager(dir, platform = process.platform) {
+  const [cmd, args] =
+    platform === 'darwin' ? ['open', [dir]] : platform === 'win32' ? ['explorer.exe', [dir]] : ['xdg-open', [dir]];
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+export const FILE_MANAGER_NAME = { darwin: 'Finder', win32: '탐색기' }[process.platform] || '파일 관리자';
+
+export async function createApp(config, { backends: injected, watch = true, openFolder = openInFileManager } = {}) {
   fs.mkdirSync(config.workspace, { recursive: true });
   const backends = injected || resolveBackends(config);
   const agentNames = Object.fromEntries(Object.entries(config.agents).map(([id, a]) => [id, a.name]));
@@ -44,6 +61,7 @@ export async function createApp(config, { backends: injected, watch = true } = {
     agents: agentsInfo(),
     limits: config.limits,
     workspace: config.workspace,
+    fileManager: FILE_MANAGER_NAME,
     permissionProfile: config.permissionProfile,
     speakingOrder: orchestrator.agentIds,
     mock: Boolean(config.forceMock),
@@ -116,6 +134,22 @@ export async function createApp(config, { backends: injected, watch = true } = {
       res.json({ path: rel, size: stat.size, mtime: stat.mtimeMs, content: buf.toString('utf8') });
     } catch (e) {
       res.status(e.code === 'ENOENT' ? 404 : 400).json({ error: e.code === 'ENOENT' ? '파일을 찾을 수 없습니다' : e.message });
+    }
+  });
+  // 작업 폴더(또는 그 안의 하위 폴더/파일이 있는 폴더)를 Finder·탐색기로 연다
+  app.post('/api/open-folder', async (req, res) => {
+    try {
+      const rel = req.body?.path ? String(req.body.path) : '';
+      let dir = config.workspace;
+      if (rel) {
+        const { abs } = resolveInWorkspace(config.workspace, rel, { allowAgency: true });
+        dir = fs.statSync(abs).isDirectory() ? abs : path.dirname(abs);
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      await openFolder(dir);
+      res.json({ ok: true, path: dir });
+    } catch (e) {
+      res.status(e.code === 'ENOENT' ? 404 : 400).json({ error: e.code === 'ENOENT' ? '폴더를 찾을 수 없습니다' : e.message });
     }
   });
   app.post('/api/message', (req, res) => {

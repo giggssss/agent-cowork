@@ -5,6 +5,7 @@ import { useAgency } from '../lib/useAgency';
 import ChatPanel from '../components/ChatPanel';
 import Sidebar from '../components/Sidebar';
 import FilePanel from '../components/FilePanel';
+import { WorkspaceLocation } from '../components/ui';
 
 const PHASES = [
   { n: 1, label: '역할 분담' },
@@ -106,6 +107,7 @@ export default function Page() {
           )}
         </p>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
+          <WorkspaceLocation path={meta?.workspace} fileManager={meta?.fileManager} variant="compact" />
           <PhaseStepper state={state} />
           <span className={`rounded-full border px-2 py-0.5 text-xs font-semibold whitespace-nowrap ${status.cls}`}>{status.label}</span>
           {busy && (

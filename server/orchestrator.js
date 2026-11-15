@@ -13,6 +13,7 @@ import { buildPrompt, workspaceSnapshot } from './prompts.js';
 import { resolveInWorkspace } from './paths.js';
 import { WORKSPACE_LOCK } from './locks.js';
 import { listTree } from './watcher.js';
+import { QuotaTracker, isQuotaError, formatClock } from './quota.js';
 
 export class StopError extends Error {
   constructor() {
@@ -49,6 +50,7 @@ function idleState() {
     roles: {},
     approvals: {},
     consensus: null,
+    quota: [], // 사용 한도에 걸려 제외 중인 CLI: [{ command, until, exact }]
     error: null,
     startedAt: null,
     finishedAt: null,
@@ -74,6 +76,7 @@ export class Orchestrator extends EventEmitter {
     this.abort = null;
     this.resumeWaiters = [];
     this.runPromise = null;
+    this.quota = new QuotaTracker({ cooldownMs: Math.max(1, this.limits.quotaCooldownMin ?? 30) * 60000 });
 
     // 서버 재시작 시 이전 상태 복원
     const saved = blackboard.readState();
@@ -111,6 +114,47 @@ export class Orchestrator extends EventEmitter {
 
   isBusy() {
     return BUSY.has(this.state.status);
+  }
+
+  /**
+   * 이 좌석의 턴을 맡을 수 있는 CLI 후보 (우선순위 순):
+   *   ① 좌석의 주 CLI → ② 같은 좌석에 설치된 다른 후보 CLI → ③ 다른 좌석의 CLI (발언 순서대로)
+   * 같은 CLI 가 여러 좌석을 대행 중이어도 한 번만 넣는다.
+   */
+  backendPool(agentId) {
+    const out = [];
+    const seen = new Set();
+    const add = (backend, seatId) => {
+      if (!backend || backend.kind === 'none') return;
+      const key = QuotaTracker.keyOf(backend) || backend;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ backend, seatId });
+    };
+    const own = this.backends[agentId];
+    add(own, own?.substitutedBy || agentId);
+    for (const alt of own?.alternates || []) add(alt, agentId);
+    for (const id of this.config.speakingOrder) {
+      const b = this.backends[id];
+      if (id === agentId || !b || b.kind !== 'cli') continue;
+      add(b, b.substitutedBy || id);
+      for (const alt of b.alternates || []) add(alt, id);
+    }
+    return out;
+  }
+
+  /** 사용 한도에 걸리지 않은 첫 번째 후보. 전부 소진이면 null */
+  pickBackend(agentId) {
+    return this.backendPool(agentId).find((p) => !this.quota.isExhausted(p.backend)) || null;
+  }
+
+  cliLabel({ backend, seatId }) {
+    const seat = this.config.agents[seatId]?.name || seatId;
+    return backend.command ? `${seat} CLI(${backend.command})` : seat;
+  }
+
+  quotaState() {
+    return this.quota.list().map(({ command, until, exact }) => ({ command, until, exact }));
   }
 
   broadcast(type, payload = {}) {
@@ -238,17 +282,47 @@ export class Orchestrator extends EventEmitter {
    * 한 에이전트의 발언/작업 턴을 실행한다.
    * @returns {Promise<{ok:boolean, parsed?:object, text?:string, error?:string}>}
    */
+  activeList() {
+    return [...this.live.values()].map(({ turnId: t, agentId: a, mode: m, taskId, session, via }) => ({
+      turnId: t,
+      agentId: a,
+      mode: m,
+      taskId,
+      session,
+      via,
+    }));
+  }
+
   async turn(agentId, mode, meta = {}, { lockOwner } = {}) {
     await this.gate();
-    const backend = this.backends[agentId];
     const agent = this.config.agents[agentId];
+    const own = this.backends[agentId];
     const writing = WRITE_MODES.has(mode);
     const owner = lockOwner || `${agentId}:${mode}`;
     const maxAttempts = 1 + Math.max(0, this.limits.retries ?? 0);
+    const poolSize = this.backendPool(agentId).length;
     let res = null;
     let turnId = null;
+    let pick = null;
+    let switches = 0;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; ) {
+      pick = this.pickBackend(agentId);
+      const quotaNow = this.quotaState();
+      if (quotaNow.length !== (this.state.quota?.length || 0)) this.setState({ quota: quotaNow }); // 재설정 시각이 지난 항목 정리
+      if (!pick) {
+        const at = this.quota.earliestReset();
+        res = {
+          ok: false,
+          text: '',
+          error: `사용 가능한 CLI 가 모두 사용 한도에 도달했습니다${at ? ` (가장 빠른 재설정 ${formatClock(at)})` : ''}`,
+        };
+        this.system(`⛽ ${agent.name} 턴을 맡을 CLI 가 없습니다 — ${res.error}. 이 턴은 건너뜁니다.`, { level: 'error', agent: agentId });
+        break;
+      }
+      const backend = pick.backend;
+      // 좌석의 주 CLI 가 아닌 다른 CLI 가 한도 백업으로 투입된 경우
+      const backup = backend !== own ? { label: this.cliLabel(pick), seat: this.config.agents[pick.seatId]?.name || pick.seatId } : null;
       turnId = randomUUID().slice(0, 8);
       const info = {
         turnId,
@@ -256,13 +330,15 @@ export class Orchestrator extends EventEmitter {
         mode,
         writing,
         taskId: meta.task?.id || null,
+        session: meta.session || null,
+        via: backup ? backup.label : null,
         phase: this.state.phase,
         text: '',
         activity: [],
         startedAt: Date.now(),
       };
       this.live.set(turnId, info);
-      this.setState({ active: [...this.live.values()].map(({ turnId: t, agentId: a, mode: m, taskId }) => ({ turnId: t, agentId: a, mode: m, taskId })) });
+      this.setState({ active: this.activeList() });
       this.broadcast('turn_start', { turn: info });
 
       const tree = listTree(this.workspace);
@@ -281,6 +357,9 @@ export class Orchestrator extends EventEmitter {
         limits: this.limits,
         mode,
         meta,
+        backup: backup
+          ? { by: backup.label, reason: `${agent.name} 좌석의 CLI(${own?.command || '?'})가 사용 한도에 도달` }
+          : null,
       });
 
       try {
@@ -295,6 +374,9 @@ export class Orchestrator extends EventEmitter {
             this.broadcast('stream', { turnId, agentId, kind: 'text', text });
           },
           onActivity: (text) => {
+            // 병렬 세션 중에는 수정 시각만으로 작성자를 가릴 수 없으므로, 쓰기 도구 사용 기록으로 미리 알려 둔다
+            const wrote = writing && /^🔧 (?:Write|Edit|MultiEdit|NotebookEdit) · (.+)$/.exec(text);
+            if (wrote && !wrote[1].startsWith('/') && !wrote[1].startsWith('..')) this.watcher?.attribute(wrote[1], agentId);
             info.activity.push(text);
             if (info.activity.length > 30) info.activity.shift();
             this.broadcast('stream', { turnId, agentId, kind: 'activity', text });
@@ -309,20 +391,44 @@ export class Orchestrator extends EventEmitter {
         this.writeIntervals.push({ agentId, start: info.startedAt, end: Date.now() });
         if (this.writeIntervals.length > 200) this.writeIntervals.shift();
       }
-      this.setState({ active: [...this.live.values()].map(({ turnId: t, agentId: a, mode: m, taskId }) => ({ turnId: t, agentId: a, mode: m, taskId })) });
+      this.setState({ active: this.activeList() });
       this.broadcast('turn_end', { turnId, agentId, ok: res.ok });
 
       if (this.abort?.signal.aborted) throw new StopError();
       if (res.ok && res.text.trim()) break;
+
+      // 사용 한도 도달 → 재시도하지 않고 그 CLI 를 재설정 시각까지 제외한 뒤, 다음 후보로 같은 턴을 즉시 다시 실행
+      const errText = `${res.error || ''}\n${res.text || ''}`;
+      const entry = !res.ok && backend.kind === 'cli' && isQuotaError(errText) ? this.quota.mark(backend, errText) : null;
+      if (entry) {
+        const next = this.pickBackend(agentId);
+        this.setState({ quota: this.quotaState() });
+        this.system(
+          `⛽ ${this.cliLabel(pick)} 사용 한도 도달 — ${formatClock(entry.until)}${entry.exact ? '' : ' (추정)'}까지 제외합니다.${
+            next
+              ? ` → **${this.cliLabel(next)}** 가 ${agent.name} 좌석의 이 턴을 바로 이어받습니다.`
+              : ' → 대신할 수 있는 CLI 가 없습니다.'
+          }${entry.message ? `\n> ${entry.message}` : ''}`,
+          { level: 'warn', agent: agentId, quota: true },
+        );
+        switches += 1;
+        if (next && switches <= poolSize) continue;
+        res = { ...res, ok: false };
+        break;
+      }
+
       const retrying = attempt < maxAttempts;
       this.system(
         `⚠ ${agent.name} 호출 실패 (${mode})${retrying ? ' — 재시도합니다' : ' — 이 턴은 건너뜁니다'}\n\`\`\`\n${(res.error || '빈 응답').slice(0, 1500)}\n\`\`\``,
         { level: 'error', agent: agentId },
       );
       res = { ...res, ok: false };
+      attempt += 1;
     }
 
     if (!res.ok) return { ok: false, error: res.error || '빈 응답' };
+    const backend = pick.backend;
+    const isBackup = backend !== own;
 
     const parsed = parseAgentOutput(res.text);
     let editResults = [];
@@ -355,7 +461,15 @@ export class Orchestrator extends EventEmitter {
       blocks: parsed.blocks,
       status: parsed.status,
       raw: elideFileEdits(res.text).trim(),
-      via: backend.substitutedBy ? this.config.agents[backend.substitutedBy]?.name : backend.kind === 'mock' ? 'mock' : null,
+      via: isBackup
+        ? this.cliLabel(pick)
+        : backend.substitutedBy
+          ? this.config.agents[backend.substitutedBy]?.name
+          : backend.kind === 'mock'
+            ? 'mock'
+            : null,
+      backup: isBackup || undefined,
+      session: meta.session && (this.limits.sessionsPerAgent ?? 1) > 1 ? meta.session : undefined,
     });
     const failedEdits = editResults.filter((r) => !r.applied && writing);
     if (failedEdits.length) {
@@ -384,7 +498,14 @@ export class Orchestrator extends EventEmitter {
     this.plan = null;
     this.directives = [];
     this.abort = new AbortController();
-    this.state = { ...idleState(), status: 'running', runId, goal: text, startedAt: new Date().toISOString() };
+    this.state = {
+      ...idleState(),
+      status: 'running',
+      runId,
+      goal: text,
+      quota: this.quotaState(), // 이전 실행에서 한도에 걸린 CLI 는 재설정 시각까지 계속 제외
+      startedAt: new Date().toISOString(),
+    };
     this.blackboard.writeGoal(text, runId);
     this.blackboard.writeState(this.state);
     this.broadcast('reset', this.snapshot());
@@ -393,7 +514,15 @@ export class Orchestrator extends EventEmitter {
     const team = this.team
       .map((t) => `${t.name}${t.substitutedBy ? `(대행: ${t.substitutedBy})` : t.kind === 'mock' ? '(mock)' : ''}`)
       .join(', ');
-    this.system(`🚀 발주 접수 — 팀 구성: ${team}\n목표를 \`.agency/goal.md\` 에 기록했습니다.`);
+    const parallel = Math.max(1, this.limits.maxParallelTasks || 1);
+    const sessions = Math.max(1, this.limits.sessionsPerAgent || 1);
+    this.system(
+      `🚀 발주 접수 — 팀 구성: ${team}\n` +
+        `📁 작업 폴더: \`${this.workspace}\`\n` +
+        `동시 실행: Task 최대 ${parallel}개 · 모델당 세션 최대 ${sessions}개 · 사용 한도 도달 시 다른 CLI 가 자동 백업\n` +
+        `목표를 \`.agency/goal.md\` 에 기록했습니다.`,
+      { workspace: this.workspace },
+    );
 
     this.runPromise = this.#run().catch(() => {});
     return runId;
@@ -513,27 +642,39 @@ export class Orchestrator extends EventEmitter {
     );
   }
 
-  // Phase 2 ─ 실무 수행 (턴제 + 파일 락)
+  // Phase 2 ─ 실무 수행 (파일 락 기반 병렬 실행 + 모델당 다중 세션)
   async #phase2() {
     this.enterPhase(2);
     const maxParallel = Math.max(1, this.limits.maxParallelTasks || 1);
+    const sessionsPerAgent = Math.max(1, this.limits.sessionsPerAgent || 1);
     const parallel = maxParallel > 1;
     const pending = this.plan.tasks.map((t) => t.id);
     const finished = new Set();
     const running = new Map(); // taskId -> Promise
-    const busyAgents = new Set();
+    const sessions = new Map(); // agentId -> 사용 중인 세션 번호 Set (#1, #2 …)
     const taskById = (id) => this.plan.tasks.find((t) => t.id === id);
+    const sessionsOf = (id) => {
+      if (!sessions.has(id)) sessions.set(id, new Set());
+      return sessions.get(id);
+    };
+    const takeSession = (id) => {
+      const used = sessionsOf(id);
+      let n = 1;
+      while (used.has(n)) n += 1;
+      used.add(n);
+      return n;
+    };
 
     const startTask = (task, keys, lockOwner) => {
-      busyAgents.add(task.owner);
-      this.updateTask(task.id, { status: 'running' });
+      const session = takeSession(task.owner);
+      this.updateTask(task.id, { status: 'running', session });
       const p = (async () => {
         try {
-          const res = await this.turn(task.owner, 'execute', { task, parallel }, { lockOwner });
+          const res = await this.turn(task.owner, 'execute', { task, parallel, session, sessionsPerAgent }, { lockOwner });
           this.updateTask(task.id, { status: res.ok ? 'done' : 'failed' });
         } finally {
           this.locks.release(lockOwner, keys);
-          busyAgents.delete(task.owner);
+          sessionsOf(task.owner).delete(session);
           finished.add(task.id);
           running.delete(task.id);
         }
@@ -548,7 +689,7 @@ export class Orchestrator extends EventEmitter {
       for (const id of [...pending]) {
         if (running.size >= maxParallel) break;
         const task = taskById(id);
-        if (busyAgents.has(task.owner)) continue;
+        if (sessionsOf(task.owner).size >= sessionsPerAgent) continue; // 이 모델의 세션이 모두 사용 중
         if (!task.dependsOn.every((d) => finished.has(d))) continue;
         const keys = parallel && task.files.length ? task.files : [WORKSPACE_LOCK];
         const lockOwner = `${task.owner}:${task.id}`;
@@ -684,6 +825,12 @@ export class Orchestrator extends EventEmitter {
 
     const started = new Date(this.state.startedAt);
     const minutes = Math.max(1, Math.round((Date.now() - started.getTime()) / 60000));
+    const outputs = listTree(this.workspace)
+      .filter((e) => e.type === 'file' && !e.path.startsWith('.agency/') && e.path !== '.gitkeep')
+      .map((e) => e.path);
+    const outputList = outputs.length
+      ? outputs.slice(0, 40).map((p) => `- \`${p}\``).join('\n') + (outputs.length > 40 ? `\n- … 외 ${outputs.length - 40}개` : '')
+      : '- (생성된 파일 없음)';
     const approvalLine = this.agentIds
       .map((id) => `${names[id].name}: ${{ APPROVED: '✅ 승인', CHANGES_REQUESTED: '✋ 수정 요청', ABSTAIN: '— 기권', NO_STATUS: '? 상태 미표기' }[consensus.approvals[id]] || '—'}`)
       .join(' · ');
@@ -694,7 +841,11 @@ export class Orchestrator extends EventEmitter {
 - **합의 결과:** ${label} (수정 루프 ${consensus.loops}회)
 - **승인 현황:** ${approvalLine}
 - **소요 시간:** 약 ${minutes}분
-- **워크스페이스:** \`${this.workspace}\`
+- **작업 폴더:** \`${this.workspace}\`
+
+## 산출물 (작업 폴더 기준 상대 경로)
+
+${outputList}
 
 ## 역할 분담
 
@@ -707,8 +858,9 @@ ${body?.trim() || '_에이전트가 보고서 본문을 작성하지 못했습�
     this.blackboard.writeReport(report);
     this.broadcast('report', { report });
     this.system(
-      `📦 ${consensus.kind === 'unresolved' ? '미합의 상태로 종료' : '납품 완료'} — 최종 보고서를 \`.agency/report.md\` 에 저장했습니다. 오른쪽 **보고서** 탭에서 실행 방법을 확인하세요.`,
-      { final: true },
+      `📦 ${consensus.kind === 'unresolved' ? '미합의 상태로 종료' : '납품 완료'} — 최종 보고서를 \`.agency/report.md\` 에 저장했습니다. 오른쪽 **보고서** 탭에서 실행 방법을 확인하세요.\n` +
+        `📁 결과물 위치: \`${this.workspace}\`\n${outputList}`,
+      { final: true, workspace: this.workspace },
     );
   }
 }

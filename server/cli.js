@@ -150,10 +150,24 @@ function createTextParser({ onChunk }) {
  * CLI 1회 호출.
  * @returns {Promise<{ok:boolean, text:string, error?:string, code?:number}>}
  */
+/**
+ * 작업 디렉토리를 CLI 에 "추가 허용 디렉토리"로 알리는 인자.
+ * macOS 의 일부 동기화 폴더(Google Drive 등)는 한글 경로를 NFD(자모 분리형)로 돌려주는데,
+ * 모델이 프롬프트에 쓰는 경로는 NFC 라서 CLI 의 권한 검사가 "작업 폴더 밖"으로 판단한다.
+ * 두 정규화 형태를 모두 허용해 이 불일치를 없앤다.
+ */
+export function addDirArgs(flag, cwd) {
+  if (!flag || !cwd) return [];
+  const forms = [...new Set([cwd, cwd.normalize('NFC'), cwd.normalize('NFD')])];
+  return forms.flatMap((d) => [flag, d]);
+}
+
 export function runCli(spec, { prompt, cwd, signal, timeoutMs = 900000, onChunk, onActivity, env = process.env }) {
   return new Promise((resolve) => {
     const usesArgPrompt = spec.prompt === 'arg';
-    const args = spec.args.map((a) => (a === '{prompt}' ? prompt : a));
+    const args = [...spec.args, ...addDirArgs(spec.addDirFlag, cwd), ...(spec.argsTail || [])].map((a) =>
+      a === '{prompt}' ? prompt : a,
+    );
     const isBatch = IS_WIN && /\.(cmd|bat)$/i.test(spec.resolved);
     if (isBatch && usesArgPrompt) {
       resolve({ ok: false, text: '', error: `${spec.command}: .cmd 래퍼에는 인자 프롬프트를 안전하게 전달할 수 없습니다. prompt:"stdin" 을 사용하세요.` });
@@ -239,7 +253,9 @@ function buildSpec(candidate, resolved, profile) {
   return {
     command: candidate.command,
     resolved,
-    args: [...(candidate.args || []), ...(candidate.profiles?.[profile] || []), ...(candidate.argsTail || [])],
+    args: [...(candidate.args || []), ...(candidate.profiles?.[profile] || [])],
+    argsTail: [...(candidate.argsTail || [])], // 위치 인자(예: stdin 을 뜻하는 '-')는 항상 맨 뒤
+    addDirFlag: candidate.addDirFlag || null,
     prompt: candidate.prompt || 'stdin',
     parser: candidate.parser || 'text',
     agentic: candidate.agentic !== false,
@@ -260,6 +276,7 @@ function cliBackend(spec, extra = {}) {
 /**
  * 각 좌석(claude/gpt/gemini)에 실제로 사용할 백엔드를 결정한다.
  * 설치된 CLI → 없으면 config.fallback 에 따라 대행/mock/제외.
+ * 같은 좌석에 설치된 나머지 후보 CLI 는 `alternates` 로 보관해, 주 CLI 가 사용 한도에 걸리면 먼저 투입한다.
  */
 export function resolveBackends(config, { env = process.env } = {}) {
   const backends = {};
@@ -269,15 +286,16 @@ export function resolveBackends(config, { env = process.env } = {}) {
       backends[id] = createMockBackend(id);
       continue;
     }
-    let found = null;
+    const found = [];
+    const seen = new Set();
     for (const candidate of agent.candidates || []) {
       const resolved = which(candidate.command, env);
-      if (resolved) {
-        found = buildSpec(candidate, resolved, config.permissionProfile);
-        break;
+      if (resolved && !seen.has(resolved)) {
+        seen.add(resolved);
+        found.push(cliBackend(buildSpec(candidate, resolved, config.permissionProfile)));
       }
     }
-    if (found) backends[id] = cliBackend(found);
+    if (found.length) backends[id] = { ...found[0], alternates: found.slice(1) };
     else missing.push(id);
   }
 
@@ -311,6 +329,7 @@ export function describeBackends(config, backends) {
       vendor: agent.vendor,
       kind: b.kind,
       command: b.command || null,
+      alternates: (b.alternates || []).map((x) => x.command),
       agentic: Boolean(b.agentic),
       substitutedBy: b.substitutedBy || null,
       note: b.note || null,
