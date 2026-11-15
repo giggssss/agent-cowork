@@ -24,5 +24,6 @@ if (missing.length) {
   console.log('  Claude : npm i -g @anthropic-ai/claude-code   → claude  (최초 실행 시 로그인)');
   console.log('  GPT    : npm i -g @openai/codex               → codex login');
   console.log('  Gemini : npm i -g @google/gemini-cli          → gemini  (최초 실행 시 로그인)');
+  console.log('           또는 Antigravity CLI                → agy     (최초 실행 시 로그인)');
 }
 console.log('');

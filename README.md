@@ -29,7 +29,9 @@ CLI 없이 화면과 흐름만 먼저 보고 싶다면 `npm run demo` (스크립
 | :-- | :-- | :-- |
 | Claude | `claude` (Claude Code) | `npm i -g @anthropic-ai/claude-code` |
 | GPT | `codex` (또는 텍스트 전용 `llm` / `sgpt`) | `npm i -g @openai/codex` → `codex login` |
-| Gemini | `gemini` (Gemini CLI) | `npm i -g @google/gemini-cli` |
+| Gemini | `gemini` (Gemini CLI) 또는 `agy` (Antigravity CLI) | `npm i -g @google/gemini-cli` / Antigravity 공식 설치 스크립트 |
+
+Gemini 좌석은 `gemini` 가 없으면 `agy` 를 사용합니다. `agy` 는 여러 회사의 모델을 고를 수 있으므로, 좌석의 모델을 고정하려면 설정의 `args` 에 `"--model", "<id>"` 를 추가하세요 (`agy models` 로 목록 확인).
 
 **CLI 가 없는 좌석은?** 기본 설정(`fallback: "substitute"`)에서는 설치된 CLI 가 그 좌석을 **대행**합니다. 예를 들어 `claude` 만 설치되어 있으면 Claude CLI 가 세 좌석을 모두 맡아 각각 독립된 호출로 토론·리뷰합니다. UI 와 대화록에는 항상 `대행` 으로 표시됩니다. 진짜 3-모델 협업을 하려면 세 CLI 를 모두 설치하세요.
 

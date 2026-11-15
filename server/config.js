@@ -89,6 +89,20 @@ export const DEFAULT_CONFIG = {
           parser: 'text',
           agentic: true,
         },
+        // Antigravity CLI — gemini CLI 가 없을 때 Gemini 좌석을 맡는다.
+        // -p 는 프롬프트를 값으로 받으며 stdin 을 읽지 않으므로 인자로 전달한다.
+        // 모델은 agy 의 기본값을 따른다. 고정하려면 args 에 '--model', '<id>' 를 추가 (`agy models` 로 확인).
+        {
+          command: 'agy',
+          args: ['-p', '{prompt}'],
+          profiles: {
+            safe: ['--mode', 'accept-edits'],
+            full: ['--dangerously-skip-permissions'],
+          },
+          prompt: 'arg',
+          parser: 'text',
+          agentic: true,
+        },
       ],
     },
   },
