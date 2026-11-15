@@ -1,0 +1,319 @@
+// CLI 래퍼 — 각 모델의 CLI 를 비대화형 서브프로세스로 호출하고 stdout 을 실시간 중계한다.
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { stripAnsi } from './protocol.js';
+import { createMockBackend } from './mock.js';
+
+const IS_WIN = process.platform === 'win32';
+
+/** PATH 에서 실행 파일을 찾는다 (Windows 는 PATHEXT 고려). 없으면 null. */
+export function which(command, env = process.env) {
+  if (!command) return null;
+  const hasDir = command.includes('/') || command.includes('\\');
+  const exts = IS_WIN ? ['', ...(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)] : [''];
+  const dirs = hasDir ? [''] : (env.PATH || env.Path || '').split(path.delimiter).filter(Boolean);
+  // Windows 에서는 확장자 있는 파일을 우선한다 (확장자 없는 셸 스크립트는 직접 실행 불가)
+  const order = IS_WIN ? [...exts.slice(1), ''] : exts;
+  for (const dir of dirs) {
+    for (const ext of order) {
+      const full = hasDir ? command + ext : path.join(dir, command + ext);
+      try {
+        if (fs.statSync(full).isFile()) {
+          if (IS_WIN && !path.extname(full)) continue;
+          return full;
+        }
+      } catch {
+        /* 다음 후보 */
+      }
+    }
+  }
+  return null;
+}
+
+function killTree(child) {
+  if (!child || child.exitCode !== null || !child.pid) return;
+  if (IS_WIN) {
+    try {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+    } catch {
+      /* 이미 종료됨 */
+    }
+  } else {
+    try {
+      process.kill(-child.pid, 'SIGTERM');
+    } catch {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* 이미 종료됨 */
+      }
+    }
+  }
+}
+
+function describeToolUse(block, cwd) {
+  const input = block.input || {};
+  let target =
+    input.file_path || input.path || input.pattern || input.command || input.url || input.description || '';
+  // 워크스페이스 안의 절대 경로는 상대 경로로 줄여 보여 준다
+  const filePath = input.file_path || input.path;
+  if (cwd && filePath && path.isAbsolute(String(filePath))) {
+    const rel = path.relative(cwd, String(filePath));
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) target = rel.split(path.sep).join('/');
+  }
+  const short = String(target).replace(/\s+/g, ' ').slice(0, 120);
+  return `🔧 ${block.name}${short ? ` · ${short}` : ''}`;
+}
+
+/** `claude -p --output-format stream-json` 의 줄 단위 JSON 이벤트를 해석한다. */
+export function createClaudeStreamParser({ onChunk, onActivity, cwd }) {
+  let buffer = '';
+  let streamedAny = false;
+  let needSeparator = false;
+  const assistantTexts = [];
+  let result = null;
+  let isError = false;
+  const stray = [];
+
+  const handle = (line) => {
+    if (!line.trim()) return;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      stray.push(line); // JSON 이 아닌 줄(경고 등)은 따로 모아 둔다
+      return;
+    }
+    if (ev.type === 'stream_event') {
+      const e = ev.event || {};
+      if (ev.parent_tool_use_id) return; // 서브에이전트의 스트림은 중계하지 않는다
+      if (e.type === 'message_start' && streamedAny) needSeparator = true;
+      if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta' && e.delta.text) {
+        if (needSeparator) {
+          onChunk?.('\n\n');
+          needSeparator = false;
+        }
+        streamedAny = true;
+        onChunk?.(e.delta.text);
+      }
+    } else if (ev.type === 'assistant') {
+      if (ev.parent_tool_use_id) return;
+      for (const block of ev.message?.content || []) {
+        if (block.type === 'text' && block.text) assistantTexts.push(block.text);
+        if (block.type === 'tool_use') onActivity?.(describeToolUse(block, cwd));
+      }
+    } else if (ev.type === 'result') {
+      if (typeof ev.result === 'string') result = ev.result;
+      isError = Boolean(ev.is_error);
+    }
+  };
+
+  return {
+    push(data) {
+      buffer += data;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        handle(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 1);
+      }
+    },
+    finish() {
+      if (buffer.trim()) handle(buffer);
+      buffer = '';
+      const joined = assistantTexts.join('\n\n');
+      // 최종 result 는 마지막 메시지뿐이다. 프로토콜 태그가 앞선 메시지에만 있으면 전체를 쓴다.
+      const hasTag = (t) => /\[(CHAT|TASK_CLAIM|PLAN|REVIEW|REPORT|FILE_EDIT|STATUS)\b/.test(t || '');
+      let text = result ?? joined;
+      if (!hasTag(result) && hasTag(joined)) text = joined;
+      if (!text && stray.length) text = stray.join('\n');
+      return { text: text || '', isError };
+    },
+  };
+}
+
+function createTextParser({ onChunk }) {
+  let all = '';
+  return {
+    push(data) {
+      all += data;
+      const clean = stripAnsi(data);
+      if (clean) onChunk?.(clean);
+    },
+    finish() {
+      return { text: stripAnsi(all), isError: false };
+    },
+  };
+}
+
+/**
+ * CLI 1회 호출.
+ * @returns {Promise<{ok:boolean, text:string, error?:string, code?:number}>}
+ */
+export function runCli(spec, { prompt, cwd, signal, timeoutMs = 900000, onChunk, onActivity, env = process.env }) {
+  return new Promise((resolve) => {
+    const usesArgPrompt = spec.prompt === 'arg';
+    const args = spec.args.map((a) => (a === '{prompt}' ? prompt : a));
+    const isBatch = IS_WIN && /\.(cmd|bat)$/i.test(spec.resolved);
+    if (isBatch && usesArgPrompt) {
+      resolve({ ok: false, text: '', error: `${spec.command}: .cmd 래퍼에는 인자 프롬프트를 안전하게 전달할 수 없습니다. prompt:"stdin" 을 사용하세요.` });
+      return;
+    }
+
+    const childEnv = { ...env, NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb', CI: '1' };
+    let child;
+    try {
+      child = isBatch
+        ? // .cmd/.bat 은 셸을 거쳐야 실행된다. 인자는 설정 파일의 고정 플래그뿐이며 프롬프트는 stdin 으로만 전달한다.
+          spawn(`"${spec.resolved}"`, args, { cwd, env: childEnv, shell: true, windowsHide: true })
+        : spawn(spec.resolved, args, { cwd, env: childEnv, windowsHide: true, detached: !IS_WIN });
+    } catch (e) {
+      resolve({ ok: false, text: '', error: `${spec.command} 실행 실패: ${e.message}` });
+      return;
+    }
+
+    const parser =
+      spec.parser === 'claude-stream-json'
+        ? createClaudeStreamParser({ onChunk, onActivity, cwd })
+        : createTextParser({ onChunk });
+    let stderr = '';
+    let settled = false;
+    let reason = null;
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      const { text, isError } = parser.finish();
+      const errTail = stripAnsi(stderr).trim().split('\n').slice(-12).join('\n');
+      if (reason) return resolve({ ok: false, text, error: reason, code });
+      if (code !== 0 || isError) {
+        return resolve({
+          ok: false,
+          text,
+          code,
+          error: `${spec.command} 가 오류로 종료되었습니다 (exit ${code})${errTail ? `\n${errTail}` : text ? `\n${text.slice(0, 600)}` : ''}`,
+        });
+      }
+      if (!text.trim()) {
+        return resolve({ ok: false, text, code, error: `${spec.command} 가 빈 응답을 반환했습니다${errTail ? `\n${errTail}` : ''}` });
+      }
+      resolve({ ok: true, text, code });
+    };
+
+    const onAbort = () => {
+      reason = '중단되었습니다';
+      killTree(child);
+    };
+    const timer = setTimeout(() => {
+      reason = `제한 시간(${Math.round(timeoutMs / 1000)}초)을 초과했습니다`;
+      killTree(child);
+    }, timeoutMs);
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => parser.push(d));
+    child.stderr.on('data', (d) => {
+      stderr += d;
+      if (stderr.length > 200000) stderr = stderr.slice(-100000);
+      // stderr 는 진행 로그로만 중계한다 (최종 응답에는 포함하지 않음)
+      const line = stripAnsi(d).trim().split('\n').pop();
+      if (line) onActivity?.(line.slice(0, 200));
+    });
+    child.on('error', (e) => {
+      reason = reason || `${spec.command} 실행 실패: ${e.message}`;
+      finish(-1);
+    });
+    child.on('close', (code) => finish(code ?? -1));
+
+    child.stdin.on('error', () => {}); // 프로세스가 먼저 죽으면 EPIPE
+    if (!usesArgPrompt) child.stdin.write(prompt);
+    child.stdin.end();
+  });
+}
+
+function buildSpec(candidate, resolved, profile) {
+  return {
+    command: candidate.command,
+    resolved,
+    args: [...(candidate.args || []), ...(candidate.profiles?.[profile] || []), ...(candidate.argsTail || [])],
+    prompt: candidate.prompt || 'stdin',
+    parser: candidate.parser || 'text',
+    agentic: candidate.agentic !== false,
+  };
+}
+
+function cliBackend(spec, extra = {}) {
+  return {
+    kind: 'cli',
+    command: spec.command,
+    path: spec.resolved,
+    agentic: spec.agentic,
+    ...extra,
+    run: (req) => runCli(spec, req),
+  };
+}
+
+/**
+ * 각 좌석(claude/gpt/gemini)에 실제로 사용할 백엔드를 결정한다.
+ * 설치된 CLI → 없으면 config.fallback 에 따라 대행/mock/제외.
+ */
+export function resolveBackends(config, { env = process.env } = {}) {
+  const backends = {};
+  const missing = [];
+  for (const [id, agent] of Object.entries(config.agents)) {
+    if (config.forceMock) {
+      backends[id] = createMockBackend(id);
+      continue;
+    }
+    let found = null;
+    for (const candidate of agent.candidates || []) {
+      const resolved = which(candidate.command, env);
+      if (resolved) {
+        found = buildSpec(candidate, resolved, config.permissionProfile);
+        break;
+      }
+    }
+    if (found) backends[id] = cliBackend(found);
+    else missing.push(id);
+  }
+
+  const available = Object.entries(backends).filter(([, b]) => b.kind === 'cli');
+  for (const id of missing) {
+    const tried = (config.agents[id].candidates || []).map((c) => c.command).join(', ');
+    if (config.fallback === 'substitute' && available.length) {
+      // 에이전트형(파일 접근 가능) CLI 를 우선해 대행시킨다
+      const [subId, sub] = available.find(([, b]) => b.agentic) || available[0];
+      backends[id] = {
+        ...sub,
+        substituteFor: id,
+        substitutedBy: subId,
+        note: `${tried} CLI 미설치 → ${config.agents[subId].name} CLI(${sub.command})가 대행`,
+      };
+    } else if (config.fallback === 'skip') {
+      backends[id] = { kind: 'none', note: `${tried} CLI 미설치 → 팀에서 제외`, run: async () => ({ ok: false, text: '', error: 'CLI 미설치' }) };
+    } else {
+      backends[id] = { ...createMockBackend(id), note: `${tried} CLI 미설치 → mock 에이전트 사용` };
+    }
+  }
+  return backends;
+}
+
+export function describeBackends(config, backends) {
+  return Object.entries(config.agents).map(([id, agent]) => {
+    const b = backends[id] || { kind: 'none' };
+    return {
+      id,
+      name: agent.name,
+      vendor: agent.vendor,
+      kind: b.kind,
+      command: b.command || null,
+      agentic: Boolean(b.agentic),
+      substitutedBy: b.substitutedBy || null,
+      note: b.note || null,
+    };
+  });
+}

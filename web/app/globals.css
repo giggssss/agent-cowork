@@ -1,0 +1,189 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-bg: #0d1017;
+  --color-panel: #131722;
+  --color-raised: #1a1f2e;
+  --color-hover: #222838;
+  --color-line: #262d3f;
+  --color-line-strong: #364058;
+  --color-ink: #e7eaf2;
+  --color-ink-2: #aab2c5;
+  --color-ink-3: #717b93;
+  --color-claude: #e08a6b;
+  --color-gpt: #3ecf9a;
+  --color-gemini: #6ea0ff;
+  --color-user: #b79cff;
+  --color-ok: #3ecf9a;
+  --color-warn: #f2b84b;
+  --color-bad: #f47373;
+  --font-sans: 'Pretendard Variable', Pretendard, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, 'D2Coding', ui-monospace, monospace;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-gemini);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* 마크다운 본문 */
+.md > :first-child {
+  margin-top: 0;
+}
+.md > :last-child {
+  margin-bottom: 0;
+}
+.md p,
+.md ul,
+.md ol,
+.md pre,
+.md table,
+.md blockquote {
+  margin: 0.55em 0;
+}
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  font-weight: 650;
+  line-height: 1.35;
+  margin: 1.1em 0 0.45em;
+  text-wrap: balance;
+}
+.md h1 {
+  font-size: 1.3em;
+}
+.md h2 {
+  font-size: 1.15em;
+}
+.md h3,
+.md h4 {
+  font-size: 1em;
+}
+.md ul {
+  list-style: disc;
+  padding-left: 1.3em;
+}
+.md ol {
+  list-style: decimal;
+  padding-left: 1.5em;
+}
+.md li {
+  margin: 0.15em 0;
+}
+.md li::marker {
+  color: var(--color-ink-3);
+}
+.md a {
+  color: var(--color-gemini);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md strong {
+  font-weight: 650;
+  color: #fff;
+}
+.md code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: rgb(255 255 255 / 0.07);
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+}
+.md pre {
+  background: #0a0c12;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  padding: 0.7em 0.9em;
+  overflow-x: auto;
+  line-height: 1.5;
+}
+.md pre code {
+  background: none;
+  padding: 0;
+  font-size: 0.85em;
+}
+.md blockquote {
+  border-left: 3px solid var(--color-line-strong);
+  padding-left: 0.9em;
+  color: var(--color-ink-2);
+}
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--color-line);
+  margin: 1em 0;
+}
+.md .table-wrap {
+  overflow-x: auto;
+}
+.md table {
+  border-collapse: collapse;
+  font-size: 0.93em;
+  width: max-content;
+  max-width: 100%;
+}
+.md th,
+.md td {
+  border: 1px solid var(--color-line);
+  padding: 0.3em 0.65em;
+  text-align: left;
+  vertical-align: top;
+}
+.md th {
+  background: rgb(255 255 255 / 0.04);
+  font-weight: 600;
+  color: var(--color-ink-2);
+}
+
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+.caret::after {
+  content: '▍';
+  margin-left: 1px;
+  animation: blink 1s steps(1) infinite;
+  color: var(--color-ink-3);
+}
+
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 7px transparent;
+  }
+}
+.live-dot {
+  animation: pulse-ring 1.4s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .caret::after,
+  .live-dot {
+    animation: none;
+  }
+}

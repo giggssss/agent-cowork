@@ -1,0 +1,33 @@
+{
+  "port": 4317,
+  "workspace": "./workspace",
+  "permissionProfile": "safe",
+  "fallback": "substitute",
+  "speakingOrder": ["gemini", "claude", "gpt"],
+  "limits": {
+    "negotiationRounds": 2,
+    "maxRevisionLoops": 3,
+    "turnTimeoutSec": 900,
+    "maxContextChars": 24000,
+    "maxParallelTasks": 1,
+    "retries": 1
+  },
+  "agents": {
+    "gpt": {
+      "candidates": [
+        {
+          "command": "codex",
+          "args": ["exec", "--skip-git-repo-check"],
+          "profiles": {
+            "safe": ["--full-auto"],
+            "full": ["--dangerously-bypass-approvals-and-sandbox"]
+          },
+          "argsTail": ["-"],
+          "prompt": "stdin",
+          "parser": "text",
+          "agentic": true
+        }
+      ]
+    }
+  }
+}

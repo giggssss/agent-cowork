@@ -1,0 +1,12 @@
+node_modules/
+web/.next/
+web/out/
+web/next-env.d.ts
+
+# 에이전트 작업 공간 (산출물과 .agency 메타데이터)
+workspace/*
+!workspace/.gitkeep
+
+# 로컬 설정
+agency.config.json
+*.log

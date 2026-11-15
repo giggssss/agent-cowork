@@ -1,0 +1,50 @@
+#!/usr/bin/env node
+// Trinity Agency 서버 실행 진입점
+//   node server/index.js [--mock] [--full-access] [--port 4317] [--workspace ./workspace]
+import { loadConfig } from './config.js';
+import { createApp } from './app.js';
+
+const config = loadConfig();
+const instance = await createApp(config);
+
+let address;
+try {
+  address = await instance.listen();
+} catch (e) {
+  console.error(
+    e.code === 'EADDRINUSE'
+      ? `포트 ${config.port} 가 이미 사용 중입니다. --port <번호> 로 다른 포트를 지정하세요.`
+      : `서버를 시작할 수 없습니다: ${e.message}`,
+  );
+  process.exit(1);
+}
+
+const url = `http://${config.host === '127.0.0.1' ? 'localhost' : config.host}:${address.port}`;
+console.log(`\n  Trinity Agency — 멀티 LLM 자율 협업 플랫폼`);
+console.log(`  웹 UI        ${url}`);
+console.log(`  워크스페이스 ${config.workspace}`);
+console.log(`  권한 프로필  ${config.permissionProfile}${config.permissionProfile === 'full' ? '  ⚠ 에이전트가 확인 없이 명령을 실행합니다' : ''}`);
+console.log(`  팀 구성`);
+for (const a of instance.agentsInfo()) {
+  const how =
+    a.kind === 'cli'
+      ? a.substitutedBy
+        ? `대행 (${a.command} CLI)`
+        : `${a.command} CLI`
+      : a.kind === 'mock'
+        ? 'mock 에이전트'
+        : '제외됨';
+  console.log(`    - ${a.name.padEnd(7)} ${how}${a.note ? `  · ${a.note}` : ''}`);
+}
+console.log(`\n  브라우저에서 위 주소를 열고 "/goal <목표>" 를 입력하세요. (종료: Ctrl+C)\n`);
+
+let closing = false;
+const shutdown = async () => {
+  if (closing) process.exit(1);
+  closing = true;
+  console.log('\n종료 중…');
+  await instance.close().catch(() => {});
+  process.exit(0);
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

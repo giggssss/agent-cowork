@@ -1,0 +1,26 @@
+{
+  "name": "trinity-agency",
+  "version": "1.0.0",
+  "description": "멀티 LLM(Claude · GPT · Gemini) 자율 협업 하청 플랫폼 — CLI 기반 오케스트레이터 + 실시간 관전 웹 UI",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "setup": "npm install && npm --prefix web install && npm run build",
+    "build": "npm --prefix web run build",
+    "start": "node server/index.js",
+    "demo": "node server/index.js --mock",
+    "dev:server": "node --watch server/index.js",
+    "dev:web": "npm --prefix web run dev",
+    "doctor": "node server/doctor.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "chokidar": "^4.0.3",
+    "diff": "^8.0.2",
+    "express": "^5.1.0",
+    "ws": "^8.18.3"
+  }
+}
