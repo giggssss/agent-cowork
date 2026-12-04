@@ -18,3 +18,6 @@ desktop.ini
 
 # 프로젝트별 작업 폴더
 projects/
+
+# 개인 실행 설정
+.claude/launch.json
