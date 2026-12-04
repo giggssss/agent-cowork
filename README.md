@@ -47,6 +47,17 @@ npm run app:mac:uninstall  # 앱과 로그인 항목 제거
 - 빌드에는 Xcode Command Line Tools(`swiftc`)가 필요합니다. 처음 실행할 때 macOS 가 Google Drive 폴더 접근을 허용할지 물으면 허용하세요.
 - 포트는 `defaults write com.trinity-agency.menubar port -int 4400` 으로 바꿀 수 있습니다.
 
+### 다른 프로젝트로 바꾸기
+
+프로젝트 하나는 작업 폴더 하나입니다. 다른 걸 만들고 싶으면 **새 프로젝트**로 시작하세요.
+
+- 화면 왼쪽 위의 **📂 프로젝트 이름 ▾** 버튼을 누르면 **새 프로젝트 시작**과 **프로젝트 목록**이 나옵니다. 메뉴 막대 앱에서는 **새 프로젝트 / 프로젝트 바꾸기…**(⌘N) 입니다.
+- 새 프로젝트는 `projects/<날짜>-<이름>/` 폴더를 새로 만들어 그 안에서 진행하므로 이전 프로젝트의 파일과 섞이지 않습니다. 입력창에서 `/new <목표>` 로 해도 됩니다.
+- 목록에서 이전 프로젝트를 **열기**하면 그 프로젝트의 대화·진행 상태·보고서가 그대로 돌아옵니다.
+- 진행 중일 때도 바꿀 수 있습니다. 버튼이 **중단하고 새로 시작**으로 바뀌고, 지금 작업을 중단한 뒤 전환합니다 (만든 파일은 남음).
+- 서버를 다시 켜면 마지막으로 연 프로젝트가 열립니다. `--workspace <경로>` 로 폴더를 지정하면 그 폴더가 우선합니다.
+- 같은 폴더에서 목표만 바꿔 다시 하려면 `/goal <목표>` 를 쓰세요.
+
 ### 필요한 것
 
 - Node.js 20 이상
@@ -66,7 +77,9 @@ Gemini 좌석은 `gemini` 가 없으면 `agy` 를 사용합니다. `agy` 는 여
 
 | 입력 | 동작 |
 | :-- | :-- |
-| `/goal <목표>` | 새 프로젝트 발주. 이전 실행의 메타데이터는 `.agency/runs/<id>/` 로 보관 |
+| `/new <목표>` | **새 폴더**에서 새 프로젝트 시작 (`projects/<날짜>-<이름>/`). 이전 결과물과 섞이지 않음 |
+| `/goal <목표>` | **지금 프로젝트 폴더**에서 새 목표로 다시 발주. 이전 실행의 메타데이터는 `.agency/runs/<id>/` 로 보관 |
+| `/projects` | 프로젝트 목록 |
 | 일반 메시지 | **끼어들기** — 다음 턴부터 모든 에이전트 프롬프트에 "발주자 개입 메시지(최우선 반영)" 로 주입 |
 | `/pause` · `/resume` | 진행 중인 턴이 끝난 뒤 일시정지 / 재개 |
 | `/stop` | 즉시 중단 (실행 중인 CLI 프로세스 트리 종료) |
@@ -147,7 +160,8 @@ CLI 마다 다른 출력(ANSI 색상, 스피너, 진행 표시줄)은 파서가 
 | 키 | 기본값 | 설명 |
 | :-- | :-- | :-- |
 | `port` | `4317` | 서버 포트 (`--port`, `AGENCY_PORT`) |
-| `workspace` | `./workspace` | 에이전트 작업 폴더 (`--workspace`, `AGENCY_WORKSPACE`) |
+| `workspace` | `./workspace` | 기본 작업 폴더. 지정하면 마지막 프로젝트 복원보다 우선 (`--workspace`, `AGENCY_WORKSPACE`) |
+| `projectsDir` | `./projects` | 새 프로젝트 폴더가 만들어지는 곳 |
 | `permissionProfile` | `safe` | `safe` \| `full` (`--full-access`) |
 | `fallback` | `substitute` | CLI 미설치 좌석 처리: `substitute`(대행) \| `mock` \| `skip`(제외) |
 | `speakingOrder` | `gemini, claude, gpt` | 토론·리뷰 발언 순서 |
@@ -195,11 +209,13 @@ server/
   paths.js         워크스페이스 경로 검증
   mock.js          데모/테스트용 mock 에이전트
   doctor.js        환경 점검
+  projects.js      프로젝트(작업 폴더) 목록·생성·마지막 프로젝트 기억
   parent-watch.js  관리 앱이 종료되면 서버도 내려가게 하는 감시
 desktop/macos/     메뉴 막대 앱 (Swift 소스 + 빌드·설치 스크립트)
 web/               Next.js + Tailwind CSS 관전 UI (정적 빌드 → web/out)
 test/              node:test 단위·통합 테스트
-workspace/         에이전트 공유 작업 폴더
+workspace/         기본 작업 폴더
+projects/          새 프로젝트마다 만들어지는 작업 폴더 (git 에서 제외)
 ```
 
 ## 개발

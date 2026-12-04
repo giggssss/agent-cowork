@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Trinity Agency 서버 실행 진입점
 //   node server/index.js [--mock] [--full-access] [--port 4317] [--workspace ./workspace]
+import path from 'node:path';
 import { loadConfig } from './config.js';
 import { createApp } from './app.js';
 import { watchParent } from './parent-watch.js';
@@ -23,6 +24,7 @@ try {
 const url = `http://${config.host === '127.0.0.1' ? 'localhost' : config.host}:${address.port}`;
 console.log(`\n  Trinity Agency — 멀티 LLM 자율 협업 플랫폼`);
 console.log(`  웹 UI        ${url}`);
+console.log(`  프로젝트     ${path.basename(config.workspace)}   (📂 프로젝트 버튼 또는 /new 로 새 프로젝트를 별도 폴더에서 시작)`);
 console.log(`  작업 폴더    ${config.workspace}   ← 에이전트가 만든 결과물이 여기에 저장됩니다`);
 console.log(`  동시 실행    Task 최대 ${config.limits.maxParallelTasks}개 · 모델당 세션 최대 ${config.limits.sessionsPerAgent}개`);
 console.log(`  권한 프로필  ${config.permissionProfile}${config.permissionProfile === 'full' ? '  ⚠ 에이전트가 확인 없이 명령을 실행합니다' : ''}`);

@@ -78,19 +78,36 @@ export class Orchestrator extends EventEmitter {
     this.runPromise = null;
     this.quota = new QuotaTracker({ cooldownMs: Math.max(1, this.limits.quotaCooldownMin ?? 30) * 60000 });
 
-    // 서버 재시작 시 이전 상태 복원
-    const saved = blackboard.readState();
+    this.#restore();
+  }
+
+  /** 작업 폴더의 .agency/ 에서 이전 상태를 복원한다 (서버 재시작·프로젝트 전환 시) */
+  #restore() {
+    this.state = idleState();
+    this.plan = null;
+    this.directives = [];
+    this.live.clear();
+    this.writeIntervals = [];
+    const saved = this.blackboard.readState();
     if (saved) {
       this.state = { ...idleState(), ...saved, active: [] };
       if (BUSY.has(this.state.status)) {
         this.state.status = 'interrupted';
         this.state.error = '서버가 재시작되어 진행 중이던 실행이 중단되었습니다. /goal 로 다시 발주하세요.';
         this.state.tasks = this.state.tasks.map((t) => (t.status === 'running' ? { ...t, status: 'pending' } : t));
-        blackboard.writeState(this.state);
+        this.blackboard.writeState(this.state);
       }
-      this.plan = blackboard.readPlan();
+      this.plan = this.blackboard.readPlan();
     }
-    if (watcher) watcher.resolveAuthor = (rel, mtime) => this.writerAt(mtime);
+    this.state.quota = this.quotaState(); // 한도 정보는 프로젝트와 무관하게 이어진다
+    if (this.watcher) this.watcher.resolveAuthor = (rel, mtime) => this.writerAt(mtime);
+  }
+
+  /** 다른 작업 폴더(프로젝트)로 전환한다. 진행 중이면 거부. */
+  attachWorkspace({ workspace, blackboard, locks, watcher = null }) {
+    if (this.isBusy()) throw new Error('진행 중인 작업이 있어 프로젝트를 바꿀 수 없습니다. 먼저 중단하세요.');
+    Object.assign(this, { workspace, blackboard, locks, watcher });
+    this.#restore();
   }
 
   // ───────────────────────── 기본 도구 ─────────────────────────

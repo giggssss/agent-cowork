@@ -311,7 +311,7 @@ function Welcome({ meta, onPick, disabled }) {
   );
 }
 
-function Composer({ busy, paused, connected, onSend, draft, setDraft }) {
+function Composer({ busy, paused, connected, onSend, draft, setDraft, finished, onNewProject }) {
   const ref = useRef(null);
   useLayoutEffect(() => {
     const el = ref.current;
@@ -332,6 +332,20 @@ function Composer({ busy, paused, connected, onSend, draft, setDraft }) {
 
   return (
     <div className="border-t border-line bg-panel px-4 pt-3 pb-3">
+      {finished && onNewProject && (
+        <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-line bg-raised/50 px-3 py-2 text-xs text-ink-2">
+          <span className="min-w-0 flex-1">
+            이 프로젝트는 끝났습니다. 다른 걸 만들려면 새 프로젝트를 시작하세요. 같은 폴더에서 이어 하려면 <code className="font-mono text-user">/goal</code>.
+          </span>
+          <button
+            type="button"
+            onClick={onNewProject}
+            className="shrink-0 rounded-md bg-ink px-2.5 py-1 text-xs font-semibold text-bg hover:bg-white"
+          >
+            📂 새 프로젝트 시작
+          </button>
+        </div>
+      )}
       <div className="flex items-end gap-2 rounded-xl border border-line-strong bg-bg px-3 py-2 focus-within:border-gemini/60">
         <label htmlFor="composer" className="sr-only">
           메시지 입력
@@ -363,14 +377,14 @@ function Composer({ busy, paused, connected, onSend, draft, setDraft }) {
       <p className="mt-1.5 flex flex-wrap gap-x-3 text-[11px] text-ink-3">
         <span>Enter 전송 · Shift+Enter 줄바꿈</span>
         <span>
-          {busy ? (paused ? '/resume 재개 · /stop 중단' : '/pause 일시정지 · /stop 중단') : '/goal 발주 · /help 도움말'}
+          {busy ? (paused ? '/resume 재개 · /stop 중단' : '/pause 일시정지 · /stop 중단') : '/goal 이 폴더에서 발주 · /new 새 폴더에서 시작 · /help 도움말'}
         </span>
       </p>
     </div>
   );
 }
 
-export default function ChatPanel({ agency, names, onOpenFile }) {
+export default function ChatPanel({ agency, names, onOpenFile, onNewProject }) {
   const { messages, live, state, meta, connected, send } = agency;
   const [draft, setDraft] = useState('');
   const scrollRef = useRef(null);
@@ -430,7 +444,16 @@ export default function ChatPanel({ agency, names, onOpenFile }) {
           ↓ 새 메시지
         </button>
       )}
-      <Composer busy={busy} paused={state?.status === 'paused'} connected={connected} onSend={send} draft={draft} setDraft={setDraft} />
+      <Composer
+        busy={busy}
+        paused={state?.status === 'paused'}
+        connected={connected}
+        onSend={send}
+        draft={draft}
+        setDraft={setDraft}
+        finished={['completed', 'unresolved', 'failed', 'stopped', 'interrupted'].includes(state?.status)}
+        onNewProject={onNewProject}
+      />
     </section>
   );
 }

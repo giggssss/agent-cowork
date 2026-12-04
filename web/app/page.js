@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAgency } from '../lib/useAgency';
 import ChatPanel from '../components/ChatPanel';
 import Sidebar from '../components/Sidebar';
 import FilePanel from '../components/FilePanel';
 import { WorkspaceLocation } from '../components/ui';
+import ProjectDialog, { ProjectButton } from '../components/ProjectDialog';
 
 const PHASES = [
   { n: 1, label: '역할 분담' },
@@ -59,6 +60,17 @@ export default function Page() {
   const [view, setView] = useState('chat'); // 좁은 화면에서 보여 줄 패널
   const [tab, setTab] = useState('files');
   const [selected, setSelected] = useState(null);
+  const [projectsOpen, setProjectsOpen] = useState(false);
+  const closeProjects = useCallback(() => setProjectsOpen(false), []);
+
+  // 메뉴 막대 앱의 "새 프로젝트…" 는 /?new=1 로 연다
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('new')) {
+      setProjectsOpen(true);
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  }, []);
 
   const names = useMemo(() => Object.fromEntries((meta?.agents || []).map((a) => [a.id, a.name])), [meta]);
   const status = STATUS[state?.status] || STATUS.idle;
@@ -95,6 +107,7 @@ export default function Page() {
             <span className="-ml-1 size-3 rounded-full bg-gemini" />
           </span>
           <h1 className="font-semibold tracking-tight">Trinity Agency</h1>
+          <ProjectButton project={meta?.project} onClick={() => setProjectsOpen(true)} />
         </div>
         <p className="order-last min-w-0 basis-full truncate text-[13px] text-ink-2 md:order-none md:basis-0 md:flex-1" title={state?.goal || ''}>
           {state?.goal ? (
@@ -164,12 +177,14 @@ export default function Page() {
           <Sidebar agency={agency} names={names} />
         </div>
         <div className={`${view === 'chat' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 lg:flex`}>
-          <ChatPanel agency={agency} names={names} onOpenFile={openFile} />
+          <ChatPanel agency={agency} names={names} onOpenFile={openFile} onNewProject={() => setProjectsOpen(true)} />
         </div>
         <div className={`${view === 'files' ? 'flex' : 'hidden'} min-h-0 w-full border-line lg:flex lg:w-[440px] lg:shrink-0 lg:border-l xl:w-[500px]`}>
           <FilePanel agency={agency} names={names} tab={tab} setTab={setTab} selected={selected} setSelected={setSelected} />
         </div>
       </main>
+
+      <ProjectDialog open={projectsOpen} onClose={closeProjects} busy={busy} currentGoal={state?.goal} />
 
       {error && (
         <div role="alert" className="fixed bottom-24 left-1/2 z-10 max-w-[90vw] -translate-x-1/2 rounded-lg border border-bad/40 bg-[#2a1518] px-4 py-2 text-[13px] text-bad shadow-xl">

@@ -116,6 +116,7 @@ struct Health: Decodable {
     let active: Int?
     let quota: Int?
     let workspace: String?
+    let project: String?
 }
 
 // MARK: - 서버 프로세스 관리
@@ -434,6 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let up = server.state == .running || server.state == .external
         add("웹 UI 열기", #selector(openUI), key: "o", enabled: up)
+        add("새 프로젝트 / 프로젝트 바꾸기…", #selector(openProjects), key: "n", enabled: up)
         add("작업 폴더 열기 (결과물)", #selector(openWorkspace), key: "f")
         menu.addItem(.separator())
 
@@ -469,9 +471,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let h = server.health {
             let label: [String: String] = [
                 "idle": "대기 중", "running": "작업 진행 중", "paused": "일시정지", "completed": "납품 완료",
-                "unresolved": "합의 실패로 종료", "failed": "실패", "stopped": "중단됨", "interrupted": "중단됨 (재개 가능)",
+                "unresolved": "합의 실패로 종료", "failed": "실패", "stopped": "중단됨", "interrupted": "중단됨 (서버 재시작)",
             ]
-            var s = "프로젝트: \(label[h.status ?? ""] ?? (h.status ?? "-"))"
+            var s = "\(h.project ?? "프로젝트") · \(label[h.status ?? ""] ?? (h.status ?? "-"))"
             if let p = h.phaseName, !p.isEmpty, h.status == "running" { s += " · \(p)" }
             if let a = h.active, a > 0 { s += " · 세션 \(a)개 작업 중" }
             lines.append(s)
@@ -494,6 +496,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // 동작
     @objc func openUI() { NSWorkspace.shared.open(server.url) }
+
+    /// 웹 UI 의 프로젝트 창을 바로 연다 (새 프로젝트 시작·이전 프로젝트 열기)
+    @objc func openProjects() {
+        if let url = URL(string: "\(server.url.absoluteString)/?new=1") { NSWorkspace.shared.open(url) }
+    }
 
     @objc func openWorkspace() {
         let path = server.workspace ?? (Settings.projectDir as NSString).appendingPathComponent("workspace")

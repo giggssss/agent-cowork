@@ -12,9 +12,12 @@ import { WorkspaceWatcher, listTree } from './watcher.js';
 import { Orchestrator } from './orchestrator.js';
 import { resolveBackends, describeBackends } from './cli.js';
 import { resolveInWorkspace } from './paths.js';
+import { createProjectDir, describeProject, isSameDir, listProjects, readCurrent, writeCurrent } from './projects.js';
 
 const HELP = `**사용할 수 있는 명령**
-- \`/goal <프로젝트 목표>\` — 새 프로젝트 발주 (예: \`/goal 반응형 포모도로 타이머 웹앱 만들어줘\`)
+- \`/new <프로젝트 목표>\` — **새 폴더**에서 새 프로젝트 시작 (이전 결과물과 섞이지 않음)
+- \`/goal <프로젝트 목표>\` — 지금 프로젝트 폴더에서 새 목표로 다시 발주 (예: \`/goal 반응형 포모도로 타이머 웹앱 만들어줘\`)
+- \`/projects\` — 프로젝트 목록 (화면 위쪽 **📂 프로젝트** 버튼으로 전환·새로 만들기)
 - \`/pause\` · \`/resume\` — 일시정지 / 재개 (진행 중인 턴이 끝난 뒤 멈춤)
 - \`/stop\` — 즉시 중단 (실행 중인 CLI 프로세스 종료)
 - 그 외 메시지 — 진행 중인 팀 대화에 끼어들기 (다음 턴부터 모든 에이전트에게 최우선 지시로 전달)`;
@@ -44,16 +47,39 @@ export function openInFileManager(dir, platform = process.platform) {
   });
 }
 
+const STATUS_LABEL = {
+  idle: '대기 중',
+  running: '진행 중',
+  paused: '일시정지',
+  completed: '납품 완료',
+  unresolved: '미합의 종료',
+  failed: '실패',
+  stopped: '중단됨',
+  interrupted: '중단됨 (서버 재시작)',
+};
+
 export const FILE_MANAGER_NAME = { darwin: 'Finder', win32: '탐색기' }[process.platform] || '파일 관리자';
 
 export async function createApp(config, { backends: injected, watch = true, openFolder = openInFileManager } = {}) {
+  config.projectsDir = path.resolve(ROOT, config.projectsDir || './projects');
+  const defaultWorkspace = config.workspace;
+  // --workspace 로 폴더를 지정하지 않았으면 마지막으로 연 프로젝트를 이어서 연다
+  if (config.workspaceExplicit === false) {
+    const last = readCurrent(config.projectsDir);
+    if (last) config.workspace = last;
+  }
   fs.mkdirSync(config.workspace, { recursive: true });
   const backends = injected || resolveBackends(config);
   const agentNames = Object.fromEntries(Object.entries(config.agents).map(([id, a]) => [id, a.name]));
-  const blackboard = new Blackboard(config.workspace, { agentNames }).init();
-  const locks = new LockManager(blackboard.locksDir);
-  locks.clearStale();
-  const watcher = watch ? new WorkspaceWatcher(config.workspace) : null;
+
+  // 작업 폴더 하나에 딸린 구성요소. 프로젝트를 바꾸면 통째로 새로 만든다.
+  const openWorkspace = (dir) => {
+    const bb = new Blackboard(dir, { agentNames }).init();
+    const lk = new LockManager(bb.locksDir);
+    lk.clearStale();
+    return { workspace: dir, blackboard: bb, locks: lk, watcher: watch ? new WorkspaceWatcher(dir) : null };
+  };
+  let { blackboard, locks, watcher } = openWorkspace(config.workspace);
   const orchestrator = new Orchestrator({ config, backends, blackboard, locks, watcher });
 
   const agentsInfo = () => describeBackends(config, backends);
@@ -61,6 +87,8 @@ export async function createApp(config, { backends: injected, watch = true, open
     agents: agentsInfo(),
     limits: config.limits,
     workspace: config.workspace,
+    project: describeProject(config.workspace, { defaultWorkspace }),
+    projectsDir: config.projectsDir,
     fileManager: FILE_MANAGER_NAME,
     permissionProfile: config.permissionProfile,
     speakingOrder: orchestrator.agentIds,
@@ -84,6 +112,18 @@ export async function createApp(config, { backends: injected, watch = true, open
     switch (name.toLowerCase()) {
       case 'goal':
         return { ok: true, runId: orchestrator.startGoal(arg) };
+      case 'new':
+        if (!arg.trim()) throw new Error('목표를 함께 입력하세요. 예: /new 포모도로 타이머 웹앱 만들어줘');
+        if (orchestrator.isBusy()) throw new Error('진행 중인 작업이 있습니다. /stop 으로 중단한 뒤 다시 시도하거나, 📂 프로젝트 버튼에서 "중단하고 시작"을 누르세요.');
+        return newProject({ goal: arg });
+      case 'projects': {
+        const list = projects();
+        const lines = list.map(
+          (p, i) => `${i + 1}. ${p.current ? '**(현재)** ' : ''}**${p.name}** — ${STATUS_LABEL[p.status] || p.status}${p.goal ? ` · ${p.goal.slice(0, 60)}` : ''}`,
+        );
+        orchestrator.system(`📂 **프로젝트 목록** (${list.length}개)\n${lines.join('\n')}\n\n화면 위쪽 **📂 프로젝트** 버튼에서 다른 프로젝트를 열거나 새로 만들 수 있습니다.`);
+        return { ok: true };
+      }
       case 'pause':
         if (!orchestrator.pause()) throw new Error('실행 중일 때만 일시정지할 수 있습니다');
         return { ok: true };
@@ -99,6 +139,73 @@ export async function createApp(config, { backends: injected, watch = true, open
       default:
         throw new Error(`알 수 없는 명령입니다: /${name} — /help 를 입력해 보세요`);
     }
+  }
+
+  // ───────────── 프로젝트(작업 폴더) 전환 ─────────────
+  const projects = () => listProjects({ projectsDir: config.projectsDir, defaultWorkspace, current: config.workspace });
+
+  let broadcastAll = () => {};
+  const wire = async () => {
+    locks.on('change', (list) => broadcastAll({ type: 'locks', locks: list }));
+    if (watcher) {
+      watcher.on('change', (change) => orchestrator.postFileChange(change));
+      watcher.on('tree', () => broadcastAll({ type: 'tree', tree: listTree(config.workspace) }));
+      watcher.on('error', (e) => console.error('[watcher]', e.message));
+      await watcher.start();
+    }
+  };
+
+  let switching = Promise.resolve();
+  /** 다른 작업 폴더로 전환한다. stopCurrent 면 진행 중인 실행을 중단한 뒤 전환. 동시에 하나씩만. */
+  function switchProject(dir, { stopCurrent = false } = {}) {
+    const job = switching.then(async () => {
+      if (orchestrator.isBusy()) {
+        if (!stopCurrent) throw Object.assign(new Error('진행 중인 작업이 있습니다. 중단하고 전환하세요.'), { status: 409 });
+        orchestrator.stop();
+        await orchestrator.runPromise;
+      }
+      if (!isSameDir(dir, config.workspace)) {
+        fs.mkdirSync(dir, { recursive: true });
+        const next = openWorkspace(dir);
+        await watcher?.stop();
+        locks.removeAllListeners('change');
+        locks.releaseAll();
+        ({ blackboard, locks, watcher } = next);
+        config.workspace = dir;
+        orchestrator.attachWorkspace(next);
+        await wire();
+      }
+      if (config.workspaceExplicit === false) writeCurrent(config.projectsDir, config.workspace);
+      broadcastAll({ type: 'reset', ...orchestrator.snapshot(), meta: meta() });
+    });
+    switching = job.catch(() => {});
+    return job;
+  }
+
+  /** 새 프로젝트 폴더를 만들어 열고, 목표가 있으면 바로 발주한다 */
+  async function newProject({ name, goal, stopCurrent = false } = {}) {
+    const g = String(goal || '').trim();
+    const n = String(name || '').trim();
+    if (!g && !n) throw new Error('프로젝트 이름이나 목표를 입력하세요');
+    if (g.length > 20000) throw new Error('목표가 너무 깁니다 (최대 20000자)');
+    if (orchestrator.isBusy() && !stopCurrent) {
+      throw Object.assign(new Error('진행 중인 작업이 있습니다. 중단하고 시작하세요.'), { status: 409 });
+    }
+    const label = n || g.split(/[\n:.(]/)[0].slice(0, 30);
+    const dir = createProjectDir(config.projectsDir, label);
+    await switchProject(dir, { stopCurrent });
+    let runId = null;
+    if (g) runId = orchestrator.startGoal(g);
+    else orchestrator.system(`📂 새 프로젝트 폴더를 열었습니다: \`${dir}\`\n입력창에 \`/goal <목표>\` 를 입력해 발주하세요.`, { workspace: dir });
+    return { ok: true, runId, project: describeProject(dir, { defaultWorkspace }) };
+  }
+
+  /** 목록에 있는 기존 프로젝트를 연다 (임의 경로는 받지 않는다) */
+  async function openProject(target, { stopCurrent = false } = {}) {
+    const found = projects().find((p) => isSameDir(p.path, String(target || '')));
+    if (!found) throw new Error('목록에 없는 프로젝트입니다');
+    await switchProject(found.path, { stopCurrent });
+    return { ok: true, project: describeProject(found.path, { defaultWorkspace }) };
   }
 
   const app = express();
@@ -134,6 +241,7 @@ export async function createApp(config, { backends: injected, watch = true, open
       active: st.active.length,
       quota: st.quota.length,
       workspace: config.workspace,
+      project: describeProject(config.workspace, { defaultWorkspace }).name,
     });
   });
   app.get('/api/snapshot', (req, res) => res.json({ ...orchestrator.snapshot(), meta: meta() }));
@@ -167,11 +275,24 @@ export async function createApp(config, { backends: injected, watch = true, open
       res.status(e.code === 'ENOENT' ? 404 : 400).json({ error: e.code === 'ENOENT' ? '폴더를 찾을 수 없습니다' : e.message });
     }
   });
-  app.post('/api/message', (req, res) => {
+  app.post('/api/message', async (req, res) => {
     try {
-      res.json(handleInput(req.body?.text));
+      res.json(await handleInput(req.body?.text));
     } catch (e) {
-      res.status(400).json({ error: e.message });
+      res.status(e.status || 400).json({ error: e.message });
+    }
+  });
+  app.get('/api/projects', (req, res) =>
+    res.json({ current: config.workspace, projectsDir: config.projectsDir, busy: orchestrator.isBusy(), projects: projects() }),
+  );
+  app.post('/api/projects', async (req, res) => {
+    const { action, name, goal, path: target, stopCurrent } = req.body || {};
+    try {
+      if (action === 'create') res.json(await newProject({ name, goal, stopCurrent: Boolean(stopCurrent) }));
+      else if (action === 'open') res.json(await openProject(target, { stopCurrent: Boolean(stopCurrent) }));
+      else res.status(400).json({ error: 'action 은 create 또는 open 이어야 합니다' });
+    } catch (e) {
+      res.status(e.status || 400).json({ error: e.message });
     }
   });
 
@@ -197,7 +318,7 @@ export async function createApp(config, { backends: injected, watch = true, open
   const send = (ws, payload) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
   };
-  const broadcastAll = (payload) => {
+  broadcastAll = (payload) => {
     const data = JSON.stringify(payload);
     for (const ws of wss.clients) if (ws.readyState === ws.OPEN) ws.send(data);
   };
@@ -212,11 +333,9 @@ export async function createApp(config, { backends: injected, watch = true, open
         return;
       }
       if (msg.type === 'input') {
-        try {
-          handleInput(msg.text);
-        } catch (e) {
-          send(ws, { type: 'error', error: e.message });
-        }
+        Promise.resolve()
+          .then(() => handleInput(msg.text))
+          .catch((e) => send(ws, { type: 'error', error: e.message }));
       }
     });
     ws.on('error', () => {});
@@ -226,25 +345,29 @@ export async function createApp(config, { backends: injected, watch = true, open
     if (ev.type === 'reset') broadcastAll({ ...ev, meta: meta() });
     else broadcastAll(ev);
   });
-  locks.on('change', (list) => broadcastAll({ type: 'locks', locks: list }));
-  if (watcher) {
-    watcher.on('change', (change) => orchestrator.postFileChange(change));
-    watcher.on('tree', () => broadcastAll({ type: 'tree', tree: listTree(config.workspace) }));
-    watcher.on('error', (e) => console.error('[watcher]', e.message));
-    await watcher.start();
-  }
+  await wire();
 
   return {
     app,
     server,
     wss,
     orchestrator,
-    blackboard,
-    locks,
-    watcher,
+    get blackboard() {
+      return blackboard;
+    },
+    get locks() {
+      return locks;
+    },
+    get watcher() {
+      return watcher;
+    },
     backends,
     agentsInfo,
     handleInput,
+    switchProject,
+    newProject,
+    openProject,
+    projects,
     listen: () =>
       new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -253,6 +376,7 @@ export async function createApp(config, { backends: injected, watch = true, open
     close: async () => {
       orchestrator.stop();
       await orchestrator.runPromise;
+      await switching;
       await watcher?.stop();
       for (const ws of wss.clients) ws.terminate();
       await new Promise((r) => server.close(r));

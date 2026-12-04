@@ -9,6 +9,8 @@ export const DEFAULT_CONFIG = {
   host: '127.0.0.1',
   port: 4317,
   workspace: './workspace',
+  // 새 프로젝트 폴더가 만들어지는 곳 (프로젝트마다 별도 작업 폴더)
+  projectsDir: './projects',
 
   // safe : 워크스페이스 내 파일 편집만 자동 승인 (셸 명령 등은 거부됨)
   // full : 모든 권한 확인을 생략 (계획서의 --dangerously-skip-permissions). 에이전트가 테스트/빌드 명령까지 실행 가능.
@@ -152,7 +154,9 @@ export function loadConfig({ argv = process.argv.slice(2), env = process.env } =
   if (flag('--full-access')) config.permissionProfile = 'full';
   if (flag('--safe')) config.permissionProfile = 'safe';
   config.forceMock = flag('--mock') || env.AGENCY_MOCK === '1';
+  config.workspaceExplicit = Boolean(env.AGENCY_WORKSPACE || opt('--workspace'));
   config.workspace = path.resolve(ROOT, config.workspace);
+  config.projectsDir = path.resolve(ROOT, config.projectsDir || './projects');
   // speakingOrder 에 없는 에이전트는 뒤에 붙인다
   const ids = Object.keys(config.agents);
   config.speakingOrder = [
