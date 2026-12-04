@@ -36,6 +36,24 @@ async function api(method, body) {
   return data;
 }
 
+/** 운영체제 폴더 선택 창을 띄운다. 취소하면 null */
+async function pickFolder(purpose, start) {
+  const r = await fetch(`${httpBase()}/api/pick-folder`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ purpose, start }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || '폴더 선택 창을 열 수 없습니다. 경로를 직접 입력하세요');
+  return data.canceled ? null : data.path;
+}
+
+/** 경로 끝부분만 보이게 줄인다 */
+function shortPath(p, keep = 3) {
+  const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+  return parts.length <= keep ? p : `…/${parts.slice(-keep).join('/')}`;
+}
+
 /** 헤더의 "📂 프로젝트" 버튼 */
 export function ProjectButton({ project, onClick }) {
   return (
@@ -57,6 +75,9 @@ export function ProjectButton({ project, onClick }) {
 
 export default function ProjectDialog({ open, onClose, busy, currentGoal }) {
   const [list, setList] = useState(null);
+  const [projectsDir, setProjectsDir] = useState('');
+  const [where, setWhere] = useState('auto'); // 'auto' = 기본 위치에 새 폴더 | 'custom' = 직접 지정
+  const [dir, setDir] = useState('');
   const [name, setName] = useState('');
   const [goal, setGoal] = useState('');
   const [pending, setPending] = useState(null); // 'create' | 경로
@@ -66,7 +87,9 @@ export default function ProjectDialog({ open, onClose, busy, currentGoal }) {
 
   const load = useCallback(async () => {
     try {
-      setList((await api('GET')).projects);
+      const data = await api('GET');
+      setList(data.projects);
+      setProjectsDir(data.projectsDir || '');
     } catch (e) {
       setError(e.message);
     }
@@ -96,18 +119,74 @@ export default function ProjectDialog({ open, onClose, busy, currentGoal }) {
       goalRef.current?.focus();
       return;
     }
+    if (where === 'custom' && !dir.trim()) {
+      setError('작업할 폴더를 고르거나 경로를 입력하세요');
+      return;
+    }
     setPending('create');
     setError(null);
     try {
-      await api('POST', { action: 'create', name: name.trim(), goal: goal.trim(), stopCurrent: busy });
+      await api('POST', {
+        action: 'create',
+        name: name.trim(),
+        goal: goal.trim(),
+        dir: where === 'custom' ? dir.trim() : undefined,
+        stopCurrent: busy,
+      });
       setName('');
       setGoal('');
+      setDir('');
+      setWhere('auto');
       onClose();
     } catch (err) {
       setError(err.message);
     } finally {
       setPending(null);
     }
+  };
+
+  const browse = async (purpose, start) => {
+    setError(null);
+    setPending('pick');
+    try {
+      return await pickFolder(purpose, start);
+    } catch (err) {
+      setError(err.message);
+      return null;
+    } finally {
+      setPending(null);
+    }
+  };
+
+  const chooseDir = async () => {
+    const picked = await browse('workdir', dir || projectsDir);
+    if (picked) {
+      setDir(picked);
+      setWhere('custom');
+    }
+  };
+
+  const changeProjectsDir = async () => {
+    const picked = await browse('projectsDir', projectsDir);
+    if (!picked) return;
+    try {
+      const r = await fetch(`${httpBase()}/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectsDir: picked }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || '기본 위치를 바꾸지 못했습니다');
+      setProjectsDir(data.projectsDir);
+      load();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const openExisting = async () => {
+    const picked = await browse('workdir', projectsDir);
+    if (picked) openProject({ path: picked });
   };
 
   const openProject = async (p) => {
@@ -174,6 +253,52 @@ export default function ProjectDialog({ open, onClose, busy, currentGoal }) {
             </span>
             <input value={name} onChange={(e) => setName(e.target.value)} placeholder="예: 포모도로 타이머" className={field} maxLength={60} />
           </label>
+          <fieldset className="space-y-1.5">
+            <legend className="mb-1 text-xs text-ink-2">작업 폴더 (에이전트가 파일을 만드는 곳)</legend>
+            <label className="flex items-start gap-2 text-[13px]">
+              <input type="radio" name="where" className="mt-1" checked={where === 'auto'} onChange={() => setWhere('auto')} />
+              <span className="min-w-0 flex-1">
+                새 폴더 자동으로 만들기
+                <span className="block truncate font-mono text-[11px] text-ink-3" title={projectsDir}>
+                  {projectsDir ? `${shortPath(projectsDir)}/<날짜-이름>` : '불러오는 중…'}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={changeProjectsDir}
+                disabled={pending !== null}
+                className="shrink-0 rounded-md border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-hover hover:text-ink disabled:opacity-50"
+                title="새 프로젝트 폴더가 만들어질 기본 위치를 바꿉니다"
+              >
+                기본 위치 변경…
+              </button>
+            </label>
+            <label className="flex items-start gap-2 text-[13px]">
+              <input type="radio" name="where" className="mt-1" checked={where === 'custom'} onChange={() => setWhere('custom')} />
+              <span className="min-w-0 flex-1">
+                폴더 직접 지정 <span className="text-[11px] text-ink-3">— 기존 폴더를 고르면 그 안의 파일을 이어서 작업합니다</span>
+              </span>
+            </label>
+            {where === 'custom' && (
+              <div className="flex gap-2 pl-6">
+                <input
+                  value={dir}
+                  onChange={(e) => setDir(e.target.value)}
+                  placeholder="예: ~/Documents/my-app (없으면 새로 만듭니다)"
+                  className={`${field} font-mono text-[12px]`}
+                  aria-label="작업 폴더 경로"
+                />
+                <button
+                  type="button"
+                  onClick={chooseDir}
+                  disabled={pending !== null}
+                  className="shrink-0 rounded-lg border border-line-strong px-2.5 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:opacity-50"
+                >
+                  {pending === 'pick' ? '선택 중…' : '찾아보기…'}
+                </button>
+              </div>
+            )}
+          </fieldset>
           {busy && (
             <p className="rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn" role="note">
               지금 진행 중인 작업{currentGoal ? ` (${currentGoal.slice(0, 40)}${currentGoal.length > 40 ? '…' : ''})` : ''}이 있습니다. 시작하면 그 작업을
@@ -195,7 +320,18 @@ export default function ProjectDialog({ open, onClose, busy, currentGoal }) {
         </form>
 
         <div className="px-5 py-4">
-          <h3 className="mb-2 text-[13px] font-semibold">프로젝트 목록</h3>
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h3 className="text-[13px] font-semibold">프로젝트 목록</h3>
+            <button
+              type="button"
+              onClick={openExisting}
+              disabled={pending !== null}
+              className="rounded-md border border-line-strong px-2 py-0.5 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:opacity-50"
+              title="컴퓨터의 아무 폴더나 골라 작업 폴더로 엽니다"
+            >
+              기존 폴더 열기…
+            </button>
+          </div>
           {error && (
             <p className="mb-2 rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad" role="alert">
               {error}
@@ -219,6 +355,9 @@ export default function ProjectDialog({ open, onClose, busy, currentGoal }) {
                         </span>
                         <span className={`shrink-0 rounded-full border px-1.5 text-[10.5px] ${cls}`}>{label}</span>
                       </div>
+                      <p className="truncate font-mono text-[10.5px] text-ink-3" title={p.path}>
+                        {shortPath(p.path, 4)}
+                      </p>
                       <p className="truncate text-xs text-ink-3" title={p.goal || ''}>
                         {p.goal || '아직 발주한 목표가 없습니다'} {p.updatedAt ? `· ${ago(p.updatedAt)}` : ''}
                       </p>

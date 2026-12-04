@@ -12,11 +12,12 @@ import { WorkspaceWatcher, listTree } from './watcher.js';
 import { Orchestrator } from './orchestrator.js';
 import { resolveBackends, describeBackends } from './cli.js';
 import { resolveInWorkspace } from './paths.js';
-import { createProjectDir, describeProject, isSameDir, listProjects, readCurrent, writeCurrent } from './projects.js';
+import { checkWorkDir, createProjectDir, describeProject, isSameDir, listProjects, pickFolder as pickFolderDialog, ProjectSettings } from './projects.js';
 
 const HELP = `**사용할 수 있는 명령**
 - \`/new <프로젝트 목표>\` — **새 폴더**에서 새 프로젝트 시작 (이전 결과물과 섞이지 않음)
 - \`/goal <프로젝트 목표>\` — 지금 프로젝트 폴더에서 새 목표로 다시 발주 (예: \`/goal 반응형 포모도로 타이머 웹앱 만들어줘\`)
+- \`/open <폴더 경로>\` — 그 폴더를 작업 폴더로 열기 (예: \`/open ~/Documents/my-app\`)
 - \`/projects\` — 프로젝트 목록 (화면 위쪽 **📂 프로젝트** 버튼으로 전환·새로 만들기)
 - \`/pause\` · \`/resume\` — 일시정지 / 재개 (진행 중인 턴이 끝난 뒤 멈춤)
 - \`/stop\` — 즉시 중단 (실행 중인 CLI 프로세스 종료)
@@ -60,14 +61,18 @@ const STATUS_LABEL = {
 
 export const FILE_MANAGER_NAME = { darwin: 'Finder', win32: '탐색기' }[process.platform] || '파일 관리자';
 
-export async function createApp(config, { backends: injected, watch = true, openFolder = openInFileManager } = {}) {
+export async function createApp(
+  config,
+  { backends: injected, watch = true, openFolder = openInFileManager, pickFolder = pickFolderDialog } = {},
+) {
   config.projectsDir = path.resolve(ROOT, config.projectsDir || './projects');
   const defaultWorkspace = config.workspace;
+  const settings = new ProjectSettings(config.stateDir);
+  if (settings.projectsDir) config.projectsDir = settings.projectsDir; // 화면에서 바꾼 기본 위치
   // --workspace 로 폴더를 지정하지 않았으면 마지막으로 연 프로젝트를 이어서 연다
-  if (config.workspaceExplicit === false) {
-    const last = readCurrent(config.projectsDir);
-    if (last) config.workspace = last;
-  }
+  if (config.workspaceExplicit === false && settings.current) config.workspace = settings.current;
+  /** 사용자가 지정한 폴더 검사: 시스템 폴더·홈 폴더 자체·앱 소스 폴더(기본 작업 폴더·프로젝트 위치 제외)는 거부 */
+  const checkDir = (p) => checkWorkDir(p, { appRoot: ROOT, allowed: [defaultWorkspace, config.projectsDir] });
   fs.mkdirSync(config.workspace, { recursive: true });
   const backends = injected || resolveBackends(config);
   const agentNames = Object.fromEntries(Object.entries(config.agents).map(([id, a]) => [id, a.name]));
@@ -116,6 +121,10 @@ export async function createApp(config, { backends: injected, watch = true, open
         if (!arg.trim()) throw new Error('목표를 함께 입력하세요. 예: /new 포모도로 타이머 웹앱 만들어줘');
         if (orchestrator.isBusy()) throw new Error('진행 중인 작업이 있습니다. /stop 으로 중단한 뒤 다시 시도하거나, 📂 프로젝트 버튼에서 "중단하고 시작"을 누르세요.');
         return newProject({ goal: arg });
+      case 'open':
+        if (!arg.trim()) throw new Error('열 폴더 경로를 입력하세요. 예: /open ~/Documents/my-app');
+        if (orchestrator.isBusy()) throw new Error('진행 중인 작업이 있습니다. /stop 으로 중단한 뒤 다시 시도하세요.');
+        return openProject(arg.trim());
       case 'projects': {
         const list = projects();
         const lines = list.map(
@@ -142,7 +151,8 @@ export async function createApp(config, { backends: injected, watch = true, open
   }
 
   // ───────────── 프로젝트(작업 폴더) 전환 ─────────────
-  const projects = () => listProjects({ projectsDir: config.projectsDir, defaultWorkspace, current: config.workspace });
+  const projects = () =>
+    listProjects({ projectsDir: config.projectsDir, defaultWorkspace, current: config.workspace, recent: settings.recent });
 
   let broadcastAll = () => {};
   const wire = async () => {
@@ -175,15 +185,15 @@ export async function createApp(config, { backends: injected, watch = true, open
         orchestrator.attachWorkspace(next);
         await wire();
       }
-      if (config.workspaceExplicit === false) writeCurrent(config.projectsDir, config.workspace);
+      settings.remember(config.workspace);
       broadcastAll({ type: 'reset', ...orchestrator.snapshot(), meta: meta() });
     });
     switching = job.catch(() => {});
     return job;
   }
 
-  /** 새 프로젝트 폴더를 만들어 열고, 목표가 있으면 바로 발주한다 */
-  async function newProject({ name, goal, stopCurrent = false } = {}) {
+  /** 새 프로젝트를 연다: dir 을 주면 그 폴더(없으면 만듦), 아니면 기본 위치에 새 폴더. 목표가 있으면 바로 발주. */
+  async function newProject({ name, goal, dir: chosen, stopCurrent = false } = {}) {
     const g = String(goal || '').trim();
     const n = String(name || '').trim();
     if (!g && !n) throw new Error('프로젝트 이름이나 목표를 입력하세요');
@@ -191,8 +201,13 @@ export async function createApp(config, { backends: injected, watch = true, open
     if (orchestrator.isBusy() && !stopCurrent) {
       throw Object.assign(new Error('진행 중인 작업이 있습니다. 중단하고 시작하세요.'), { status: 409 });
     }
-    const label = n || g.split(/[\n:.(]/)[0].slice(0, 30);
-    const dir = createProjectDir(config.projectsDir, label);
+    let dir;
+    if (String(chosen || '').trim()) {
+      dir = checkDir(chosen);
+      fs.mkdirSync(dir, { recursive: true });
+    } else {
+      dir = createProjectDir(config.projectsDir, n || g.split(/[\n:.(]/)[0].slice(0, 30));
+    }
     await switchProject(dir, { stopCurrent });
     let runId = null;
     if (g) runId = orchestrator.startGoal(g);
@@ -200,12 +215,23 @@ export async function createApp(config, { backends: injected, watch = true, open
     return { ok: true, runId, project: describeProject(dir, { defaultWorkspace }) };
   }
 
-  /** 목록에 있는 기존 프로젝트를 연다 (임의 경로는 받지 않는다) */
+  /** 목록에 있는 프로젝트나, 사용자가 지정한 기존 폴더를 연다 */
   async function openProject(target, { stopCurrent = false } = {}) {
     const found = projects().find((p) => isSameDir(p.path, String(target || '')));
-    if (!found) throw new Error('목록에 없는 프로젝트입니다');
-    await switchProject(found.path, { stopCurrent });
-    return { ok: true, project: describeProject(found.path, { defaultWorkspace }) };
+    const dir = found ? found.path : checkDir(target);
+    if (!fs.existsSync(dir)) throw new Error(`폴더가 없습니다: ${dir}`);
+    await switchProject(dir, { stopCurrent });
+    return { ok: true, project: describeProject(dir, { defaultWorkspace }) };
+  }
+
+  /** 새 프로젝트가 만들어질 기본 위치를 바꾼다 */
+  function setProjectsDir(target) {
+    const dir = checkWorkDir(target, { appRoot: ROOT, allowed: [path.join(ROOT, 'projects')] });
+    fs.mkdirSync(dir, { recursive: true });
+    config.projectsDir = dir;
+    settings.update({ projectsDir: dir });
+    broadcastAll({ type: 'meta', meta: meta() });
+    return { ok: true, projectsDir: dir };
   }
 
   const app = express();
@@ -282,13 +308,38 @@ export async function createApp(config, { backends: injected, watch = true, open
       res.status(e.status || 400).json({ error: e.message });
     }
   });
+  // 새 프로젝트 기본 위치 바꾸기
+  app.post('/api/settings', (req, res) => {
+    try {
+      if (req.body?.projectsDir === undefined) return res.status(400).json({ error: '바꿀 설정이 없습니다' });
+      res.json(setProjectsDir(req.body.projectsDir));
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+  // 운영체제 폴더 선택 창 (서버가 같은 컴퓨터에서 띄운다)
+  let picking = false;
+  app.post('/api/pick-folder', async (req, res) => {
+    if (picking) return res.status(409).json({ error: '폴더 선택 창이 이미 열려 있습니다' });
+    picking = true;
+    try {
+      const prompt = req.body?.purpose === 'projectsDir' ? '새 프로젝트를 만들 기본 위치를 선택하세요' : '작업 폴더를 선택하세요';
+      const start = req.body?.start ? String(req.body.start) : config.projectsDir;
+      const picked = await pickFolder({ prompt, start });
+      res.json(picked ? { path: picked } : { canceled: true });
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    } finally {
+      picking = false;
+    }
+  });
   app.get('/api/projects', (req, res) =>
     res.json({ current: config.workspace, projectsDir: config.projectsDir, busy: orchestrator.isBusy(), projects: projects() }),
   );
   app.post('/api/projects', async (req, res) => {
-    const { action, name, goal, path: target, stopCurrent } = req.body || {};
+    const { action, name, goal, dir, path: target, stopCurrent } = req.body || {};
     try {
-      if (action === 'create') res.json(await newProject({ name, goal, stopCurrent: Boolean(stopCurrent) }));
+      if (action === 'create') res.json(await newProject({ name, goal, dir, stopCurrent: Boolean(stopCurrent) }));
       else if (action === 'open') res.json(await openProject(target, { stopCurrent: Boolean(stopCurrent) }));
       else res.status(400).json({ error: 'action 은 create 또는 open 이어야 합니다' });
     } catch (e) {
@@ -367,7 +418,9 @@ export async function createApp(config, { backends: injected, watch = true, open
     switchProject,
     newProject,
     openProject,
+    setProjectsDir,
     projects,
+    settings,
     listen: () =>
       new Promise((resolve, reject) => {
         server.once('error', reject);

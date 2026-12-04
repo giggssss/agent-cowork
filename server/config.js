@@ -157,6 +157,8 @@ export function loadConfig({ argv = process.argv.slice(2), env = process.env } =
   config.workspaceExplicit = Boolean(env.AGENCY_WORKSPACE || opt('--workspace'));
   config.workspace = path.resolve(ROOT, config.workspace);
   config.projectsDir = path.resolve(ROOT, config.projectsDir || './projects');
+  // 화면에서 바꾼 설정(새 프로젝트 기본 위치·마지막 프로젝트·최근 폴더)을 기억하는 곳
+  config.stateDir = path.resolve(ROOT, env.AGENCY_STATE_DIR || '.trinity');
   // speakingOrder 에 없는 에이전트는 뒤에 붙인다
   const ids = Object.keys(config.agents);
   config.speakingOrder = [

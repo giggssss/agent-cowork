@@ -7,7 +7,8 @@ import path from 'node:path';
 import { DEFAULT_CONFIG } from '../server/config.js';
 import { createApp } from '../server/app.js';
 import { createMockBackend } from '../server/mock.js';
-import { projectSlug, createProjectDir, listProjects, readCurrent, writeCurrent } from '../server/projects.js';
+import { projectSlug, createProjectDir, listProjects, checkWorkDir, ProjectSettings } from '../server/projects.js';
+import { ROOT } from '../server/config.js';
 
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 
@@ -32,7 +33,7 @@ test('projectSlug: 날짜 + 이름, 위험한 문자 제거, 한글 유지', () 
   assert.equal(projectSlug('한글'.normalize('NFD'), now), '20261204-한글'); // macOS 가 돌려주는 NFD 도 NFC 로
 });
 
-test('createProjectDir·listProjects·current: 겹치지 않는 폴더, 최근 순 목록, 마지막 프로젝트 기억', () => {
+test('createProjectDir·listProjects·ProjectSettings: 겹치지 않는 폴더, 최근 순 목록, 설정 기억', () => {
   const root = path.join(tmp('ta-p-'), 'projects');
   const def = tmp('ta-def-');
   const now = new Date(2026, 11, 4);
@@ -51,11 +52,124 @@ test('createProjectDir·listProjects·current: 겹치지 않는 폴더, 최근 �
   assert.equal(list[2].isDefault, true);
   assert.match(list[2].name, /^기본 작업 폴더/);
 
-  assert.equal(readCurrent(root), null);
-  writeCurrent(root, b);
-  assert.equal(readCurrent(root), b);
+  // 최근에 연 바깥 폴더도 목록에 나온다
+  const outside = tmp('ta-outside-');
+  assert.ok(listProjects({ projectsDir: root, defaultWorkspace: def, current: a, recent: [outside] }).some((p) => p.path === outside));
+
+  const stateDir = tmp('ta-state-');
+  const st = new ProjectSettings(stateDir);
+  assert.equal(st.current, null);
+  st.remember(b);
+  st.remember(outside);
+  st.update({ projectsDir: root });
+  const again = new ProjectSettings(stateDir); // 파일에서 다시 읽기
+  assert.equal(again.current, outside);
+  assert.deepEqual(again.recent, [outside, b]);
+  assert.equal(again.projectsDir, root);
   fs.rmSync(b, { recursive: true });
-  assert.equal(readCurrent(root), null); // 사라진 폴더는 무시
+  assert.deepEqual(again.recent, [outside]); // 사라진 폴더는 무시
+  assert.equal(new ProjectSettings(null).current, null); // stateDir 없으면 메모리에만
+});
+
+test('checkWorkDir: 사용자가 지정한 폴더를 검사한다', () => {
+  const home = '/Users/me';
+  const opts = { appRoot: '/Users/me/dev/agency', allowed: ['/Users/me/dev/agency/workspace'], home, platform: 'darwin' };
+  assert.equal(checkWorkDir('~/Documents/my-app', opts), '/Users/me/Documents/my-app');
+  assert.equal(checkWorkDir('/Users/me/Documents/a/../b/', opts), '/Users/me/Documents/b');
+  assert.equal(checkWorkDir('/Users/me/dev/agency/workspace/sub', opts), '/Users/me/dev/agency/workspace/sub');
+  for (const [bad, why] of [
+    ['', /경로를 입력/],
+    ['relative/dir', /전체 경로/],
+    ['/', /최상위/],
+    ['~', /홈 폴더 자체/],
+    ['/Users/me/', /홈 폴더 자체/],
+    ['/System/Library/x', /시스템 폴더/],
+    ['/usr/local/bin', /시스템 폴더/],
+    ['/Users/me/dev/agency', /앱 소스 폴더/],
+    ['/Users/me/dev/agency/server', /앱 소스 폴더/],
+  ]) {
+    assert.throws(() => checkWorkDir(bad, opts), why, bad);
+  }
+  assert.throws(() => checkWorkDir('C:\\Windows\\System32', { home: 'C:\\Users\\me', platform: 'win32' }), /시스템 폴더/);
+  const file = path.join(tmp('ta-file-'), 'a.txt');
+  fs.writeFileSync(file, 'x');
+  assert.throws(() => checkWorkDir(file, { home }), /파일입니다/);
+});
+
+test('작업 폴더 직접 지정·기존 폴더 열기·기본 위치 변경·폴더 선택 창 (HTTP API)', async () => {
+  const config = makeConfig();
+  const picks = [];
+  let nextPick = null;
+  const instance = await createApp(config, {
+    backends: mockTeam(),
+    watch: false,
+    pickFolder: async (opts) => {
+      picks.push(opts);
+      return nextPick;
+    },
+  });
+  const { orchestrator } = instance;
+  const { port } = await instance.listen();
+  const base = `http://127.0.0.1:${port}`;
+  const post = (url, body) =>
+    fetch(`${base}${url}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    // 1) 새 프로젝트를 내가 고른 폴더(아직 없음)에서 시작
+    const mine = path.join(tmp('ta-mine-'), '내-앱');
+    let r = await post('/api/projects', { action: 'create', goal: '내 폴더에서 해 줘', dir: mine });
+    assert.equal(r.status, 200);
+    assert.equal(config.workspace, mine);
+    await orchestrator.runPromise;
+    assert.equal(orchestrator.state.status, 'completed');
+    assert.ok(fs.existsSync(path.join(mine, '.agency', 'report.md')));
+
+    // 2) 이미 파일이 있는 기존 폴더 열기 → 목록에 남는다
+    const existing = tmp('ta-existing-');
+    fs.writeFileSync(path.join(existing, 'main.py'), 'print(1)\n');
+    r = await post('/api/projects', { action: 'open', path: existing });
+    assert.equal(r.status, 200);
+    assert.equal(config.workspace, existing);
+    assert.ok(orchestrator.snapshot().tree.some((t) => t.path === 'main.py'));
+    const list = await (await fetch(`${base}/api/projects`)).json();
+    assert.ok(list.projects.some((p) => p.path === mine));
+    assert.ok(list.projects.some((p) => p.path === existing && p.current));
+
+    // 위험한 경로·없는 폴더는 거부
+    for (const bad of ['/usr', '/', 'relative', path.join(ROOT, 'server'), path.join(existing, 'nope')]) {
+      r = await post('/api/projects', { action: 'open', path: bad });
+      assert.equal(r.status, 400, bad);
+    }
+    r = await post('/api/projects', { action: 'create', goal: 'x', dir: '/etc/evil' });
+    assert.equal(r.status, 400);
+    assert.equal(config.workspace, existing);
+
+    // 3) 새 프로젝트 기본 위치 바꾸기
+    const newHome = path.join(tmp('ta-home-'), 'MyProjects');
+    r = await post('/api/settings', { projectsDir: newHome });
+    assert.equal(r.status, 200);
+    assert.equal(config.projectsDir, newHome);
+    assert.ok(fs.existsSync(newHome));
+    r = await post('/api/projects', { action: 'create', name: '기본 위치 확인' });
+    assert.equal(path.dirname(config.workspace), newHome);
+    assert.equal((await post('/api/settings', { projectsDir: '/System' })).status, 400);
+    assert.equal((await post('/api/settings', {})).status, 400);
+
+    // 4) 폴더 선택 창: 고른 경로 / 취소
+    nextPick = '/Users/someone/picked';
+    r = await post('/api/pick-folder', { purpose: 'projectsDir' });
+    assert.deepEqual(await r.json(), { path: '/Users/someone/picked' });
+    assert.match(picks[0].prompt, /기본 위치/);
+    nextPick = null;
+    r = await post('/api/pick-folder', {});
+    assert.deepEqual(await r.json(), { canceled: true });
+
+    // 5) 채팅 명령 /open
+    await instance.handleInput(`/open ${mine}`);
+    assert.equal(config.workspace, mine);
+    assert.throws(() => instance.handleInput('/open'), /경로를 입력/);
+  } finally {
+    await instance.close();
+  }
 });
 
 test('새 프로젝트는 별도 폴더에서 진행되고, 이전 프로젝트로 돌아가면 그 대화·상태가 복원된다', async () => {
@@ -95,7 +209,7 @@ test('새 프로젝트는 별도 폴더에서 진행되고, 이전 프로젝트�
     assert.ok(!orchestrator.snapshot().messages.some((m) => /두 번째/.test(m.text || '')));
     assert.equal(instance.blackboard.workspace, first);
 
-    await assert.rejects(instance.openProject('/etc'), /목록에 없는 프로젝트/);
+    await assert.rejects(instance.openProject('/etc'), /시스템 폴더/);
     assert.throws(() => instance.handleInput('/new'), /목표를 함께/);
     instance.handleInput('/projects');
     assert.match(orchestrator.snapshot().messages.at(-1).text, /프로젝트 목록\*\* \(2개\)/);
@@ -144,7 +258,7 @@ test('진행 중에는 전환을 막고, stopCurrent 면 중단한 뒤 새 프�
     r = await post({ action: 'open', path: first });
     assert.equal(r.status, 200);
     assert.equal(config.workspace, first);
-    assert.equal((await post({ action: 'open', path: '/tmp' })).status, 400);
+    assert.equal((await post({ action: 'open', path: '/usr/bin' })).status, 400);
     assert.equal((await post({ action: 'nope' })).status, 400);
     assert.equal((await post({ action: 'create' })).status, 400);
     const meta = await (await fetch(`${base}/api/snapshot`)).json();
@@ -155,15 +269,18 @@ test('진행 중에는 전환을 막고, stopCurrent 면 중단한 뒤 새 프�
   }
 });
 
-test('서버를 다시 켜면 마지막으로 연 프로젝트를 이어서 연다 (--workspace 를 지정하지 않은 경우)', async () => {
+test('서버를 다시 켜면 마지막 프로젝트와 기본 위치를 이어서 쓴다 (--workspace 를 지정하지 않은 경우)', async () => {
   const config = makeConfig();
   config.workspaceExplicit = false;
+  config.stateDir = tmp('ta-state-');
+  const customHome = path.join(tmp('ta-home-'), 'P');
   const def = config.workspace;
   const a = await createApp(config, { backends: mockTeam(), watch: false });
   let created;
   try {
+    a.setProjectsDir(customHome);
     created = (await a.newProject({ name: '이어서 열기' })).project.path;
-    assert.equal(readCurrent(config.projectsDir), created);
+    assert.equal(path.dirname(created), customHome);
   } finally {
     await a.close();
   }
@@ -172,6 +289,7 @@ test('서버를 다시 켜면 마지막으로 연 프로젝트를 이어서 연�
   const b = await createApp(again, { backends: mockTeam(), watch: false });
   try {
     assert.equal(again.workspace, created);
+    assert.equal(again.projectsDir, customHome);
   } finally {
     await b.close();
   }

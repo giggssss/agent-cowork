@@ -84,6 +84,8 @@ function reducer(s, ev) {
     }
     case 'state':
       return { ...s, state: ev.state };
+    case 'meta':
+      return { ...s, meta: ev.meta };
     case 'plan':
       return { ...s, plan: ev.plan, draftPlan: null };
     case 'draft_plan':
