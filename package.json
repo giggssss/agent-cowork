@@ -15,6 +15,8 @@
     "dev:server": "node --watch server/index.js",
     "dev:web": "npm --prefix web run dev",
     "doctor": "node server/doctor.js",
+    "app:mac": "bash desktop/macos/build.sh",
+    "app:mac:uninstall": "bash desktop/macos/build.sh --uninstall",
     "test": "node --test test/"
   },
   "dependencies": {

@@ -121,6 +121,21 @@ export async function createApp(config, { backends: injected, watch = true, open
   });
   app.use(express.json({ limit: '1mb' }));
 
+  // 메뉴 막대 앱 등 외부 관리 도구용 가벼운 상태 확인
+  app.get('/api/health', (req, res) => {
+    const st = orchestrator.state;
+    res.json({
+      app: 'trinity-agency',
+      ok: true,
+      pid: process.pid,
+      status: st.status,
+      phaseName: st.phaseName,
+      goal: st.goal,
+      active: st.active.length,
+      quota: st.quota.length,
+      workspace: config.workspace,
+    });
+  });
   app.get('/api/snapshot', (req, res) => res.json({ ...orchestrator.snapshot(), meta: meta() }));
   app.get('/api/tree', (req, res) => res.json({ tree: listTree(config.workspace) }));
   app.get('/api/file', (req, res) => {
