@@ -105,6 +105,10 @@ function respond(agentId, meta) {
       return `[CHAT]\n(mock) 지적을 수용해 불필요한 타이머를 제거했습니다.\n\n[FILE_EDIT path="index.html"]\n${HTML_V2}[/FILE_EDIT]\n\n[STATUS: DONE]\n`;
     case 'report':
       return `[REPORT]\n## 결과물 요약 (MOCK)\n목표: ${goal}\n\n| 파일 | 설명 |\n| :-- | :-- |\n| \`DESIGN.md\` | 요구사항·구조 문서 |\n| \`index.html\` | 메인 화면 |\n| \`logic.test.js\` | 로직 테스트 |\n\n## 실행 방법\n1. 워크스페이스의 \`index.html\` 을 브라우저로 엽니다.\n2. 테스트: \`node --test logic.test.js\`\n\n> 이 보고서는 mock 에이전트가 생성한 예시입니다. 실제 LLM 산출물이 아닙니다.\n`;
+    case 'brief': {
+      const want = String(meta.userText || '프로젝트').trim();
+      return `[CHAT]\n(mock) "${want}" 을(를) 원하시는군요. 웹 앱으로, 혼자 쓰는 용도로 가정해 발주서를 정리했습니다. 바꿀 점이 있으면 말씀해 주세요.\n\n[GOAL]\n${want} — 반응형 단일 페이지 웹 앱. 데이터는 브라우저 로컬 저장소에 보관하고, 핵심 로직 테스트를 포함한다. 완료 기준: index.html 을 열면 바로 동작.\n`;
+    }
     default:
       return `[CHAT]\n(mock) 확인했습니다.\n`;
   }

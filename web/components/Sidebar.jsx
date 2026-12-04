@@ -22,7 +22,7 @@ function Section({ title, aside, children }) {
 }
 
 function backendLabel(a) {
-  if (a.kind === 'cli') return a.substitutedBy ? `${a.command} CLI 대행` : `${a.command} CLI`;
+  if (a.kind === 'cli') return a.substitutedBy ? `${a.display || a.command} CLI 대행` : `${a.display || a.command} CLI`;
   if (a.kind === 'mock') return 'mock 에이전트';
   return '제외됨';
 }
@@ -41,7 +41,7 @@ export default function Sidebar({ agency, names }) {
   for (const t of Object.values(live)) (liveByAgent[t.agentId] ||= []).push(t);
   const now = Date.now();
   const quota = (state?.quota || []).filter((q) => q.until > now);
-  const quotaOf = (command) => quota.find((q) => q.command === command);
+  const quotaOf = (a) => quota.find((q) => (q.key && a.quotaKey ? q.key === a.quotaKey : q.command === a.command));
   const shownPlan = plan || draftPlan;
   const tasks = plan ? state?.tasks?.length ? state.tasks : plan.tasks : draftPlan?.tasks || [];
   const doneCount = tasks.filter((t) => t.status === 'done').length;
@@ -58,7 +58,7 @@ export default function Sidebar({ agency, names }) {
             const turn = turns[0];
             const role = shownPlan?.roles?.[a.id];
             const degraded = a.kind !== 'cli' || a.substitutedBy;
-            const limited = a.command ? quotaOf(a.command) : null;
+            const limited = a.command ? quotaOf(a) : null;
             return (
               <li key={a.id} className={`flex gap-2.5 ${a.kind === 'none' ? 'opacity-45' : ''}`}>
                 <span style={{ color: agentColor(a.id) }}>
@@ -71,7 +71,7 @@ export default function Sidebar({ agency, names }) {
                     </span>
                     <span
                       className={`rounded border px-1 text-[10px] ${degraded ? 'border-warn/40 text-warn' : 'border-line-strong text-ink-3'}`}
-                      title={[a.note || `${a.vendor} · ${backendLabel(a)}`, a.alternates?.length ? `백업 후보: ${a.alternates.join(', ')}` : ''].filter(Boolean).join('\n')}
+                      title={[a.note || `${a.vendor} · ${backendLabel(a)}`, a.alternates?.length ? `한도 도달 시 먼저 투입: ${a.alternates.join(', ')}` : ''].filter(Boolean).join('\n')}
                     >
                       {backendLabel(a)}
                     </span>
@@ -83,8 +83,8 @@ export default function Sidebar({ agency, names }) {
                   </div>
                   {limited && (
                     <p className="text-[11px] text-warn" title="이 CLI 가 사용 한도에 도달해, 그동안 다른 CLI 가 이 좌석의 턴을 대신 맡습니다">
-                      ⛽ 한도 도달 · {hhmm(limited.until)}
-                      {limited.exact ? '' : '(추정)'}까지 다른 CLI 가 백업
+                      ⛽ {limited.label && limited.label !== a.command ? `${limited.label} ` : ''}한도 도달 · {hhmm(limited.until)}
+                      {limited.exact ? '' : '(추정)'}까지 {a.alternates?.length ? a.alternates[0] : '다른 CLI'} 가 백업
                     </p>
                   )}
                   {turns.length > 1 ? (

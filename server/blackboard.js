@@ -118,10 +118,20 @@ export class Blackboard {
     this.#writeAtomic('goal.md', `# 프로젝트 목표\n\n${goal}\n\n- 실행 ID: ${runId}\n- 발주 시각: ${new Date().toISOString()}\n`);
   }
 
-  /** 새 /goal 시작 전에 이전 실행의 메타데이터를 runs/<id>/ 로 옮긴다. */
-  archiveRun(runId) {
+  /**
+   * 새 /goal 시작 전에 이전 실행의 메타데이터를 runs/<id>/ 로 옮긴다.
+   * carry: 새 실행으로 가져갈 메시지(발주 전 기획 대화) — 보관본에서는 뺀다.
+   * 보관할 대화도 목표도 없으면(기획 대화만 있었던 경우) 보관 폴더를 만들지 않는다.
+   */
+  archiveRun(runId, { carry = [] } = {}) {
+    if (carry.length) {
+      const ids = new Set(carry.map((m) => m.id));
+      this.messages = this.messages.filter((m) => !ids.has(m.id));
+      this.#rewriteLogs();
+    }
+    const worth = ['goal.md', 'messages.jsonl'].some((f) => fs.existsSync(this.file(f)));
     const existing = RUN_FILES.filter((f) => fs.existsSync(this.file(f)));
-    if (existing.length) {
+    if (worth && existing.length) {
       const dest = path.join(this.dir, 'runs', runId || `run-${Date.now()}`);
       fs.mkdirSync(dest, { recursive: true });
       for (const f of existing) {
@@ -132,8 +142,106 @@ export class Blackboard {
           fs.rmSync(this.file(f), { force: true });
         }
       }
+    } else {
+      for (const f of existing) fs.rmSync(this.file(f), { force: true });
     }
     this.messages = [];
+  }
+
+  #rewriteLogs() {
+    if (!this.messages.length) {
+      for (const f of ['messages.jsonl', 'chat_history.md']) fs.rmSync(this.file(f), { force: true });
+      return;
+    }
+    this.#writeAtomic('messages.jsonl', this.messages.map((m) => `${JSON.stringify(m)}\n`).join(''));
+    this.#writeAtomic('chat_history.md', this.messages.map((m) => `${renderForHistory(m, this.agentNames)}\n`).join(''));
+  }
+
+  /** 이전 실행 목록 (runs/<id>/) — 최근 것부터 */
+  listRuns() {
+    const root = path.join(this.dir, 'runs');
+    let names = [];
+    try {
+      names = fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+    } catch {
+      return [];
+    }
+    const runs = names.map((id) => {
+      const dir = path.join(root, id);
+      const read = (f) => {
+        try {
+          return fs.readFileSync(path.join(dir, f), 'utf8');
+        } catch {
+          return null;
+        }
+      };
+      let state = null;
+      try {
+        state = JSON.parse(read('state.json'));
+      } catch {
+        /* 상태 파일 없음 */
+      }
+      const log = read('messages.jsonl') || '';
+      let first = null;
+      let last = null;
+      let count = 0;
+      let goal = state?.goal || null;
+      for (const line of log.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const m = JSON.parse(line);
+          count += 1;
+          first ??= m.ts;
+          last = m.ts;
+          if (!goal && m.isGoal) goal = String(m.text || '').replace(/^\/goal\s*/, '');
+        } catch {
+          /* 깨진 줄 */
+        }
+      }
+      if (!goal) goal = read('goal.md')?.match(/# 프로젝트 목표\s+([\s\S]*?)\n\n- 실행 ID/)?.[1]?.trim() || null;
+      const startedAt = state?.startedAt ? Date.parse(state.startedAt) : first;
+      return {
+        id,
+        goal,
+        status: state?.status || null,
+        startedAt: Number.isFinite(startedAt) ? startedAt : null,
+        finishedAt: state?.finishedAt ? Date.parse(state.finishedAt) : last,
+        messages: count,
+        hasReport: fs.existsSync(path.join(dir, 'report.md')),
+      };
+    });
+    return runs.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  }
+
+  /** 이전 실행 하나의 기록 (읽기 전용) */
+  readRun(id) {
+    if (!/^[\w.-]+$/.test(String(id)) || id === '.' || id === '..') return null;
+    const dir = path.join(this.dir, 'runs', id);
+    if (!fs.existsSync(dir)) return null;
+    const read = (f) => {
+      try {
+        return fs.readFileSync(path.join(dir, f), 'utf8');
+      } catch {
+        return null;
+      }
+    };
+    const json = (f) => {
+      try {
+        return JSON.parse(read(f));
+      } catch {
+        return null;
+      }
+    };
+    const messages = [];
+    for (const line of (read('messages.jsonl') || '').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        messages.push(JSON.parse(line));
+      } catch {
+        /* 깨진 줄 */
+      }
+    }
+    return { id, state: json('state.json'), plan: json('plan.json'), report: read('report.md'), messages };
   }
 
   append(msg) {

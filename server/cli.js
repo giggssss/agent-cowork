@@ -4,8 +4,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { stripAnsi } from './protocol.js';
 import { createMockBackend } from './mock.js';
+import { AGY_GROUP_LABEL, agyGroupOf, agyUsage, pickAgyModel } from './agy.js';
 
 const IS_WIN = process.platform === 'win32';
+
+// 프로세스를 만들 수 없는 시스템 상태 (CLI 문제가 아니므로 다른 CLI 로 넘겨도 똑같이 실패한다)
+const SYSTEM_SPAWN_ERRORS = new Set(['EBADF', 'EMFILE', 'ENFILE', 'EAGAIN', 'ENOMEM']);
+
+function spawnFailure(command, e) {
+  if (SYSTEM_SPAWN_ERRORS.has(e?.code)) {
+    return {
+      ok: false,
+      text: '',
+      systemError: true,
+      error: `${command} 를 실행하지 못했습니다 (${e.code}): 서버가 열 수 있는 파일·프로세스 수가 바닥났습니다. 서버를 다시 시작하세요 (메뉴 막대 → 재시작).`,
+    };
+  }
+  return { ok: false, text: '', error: `${command} 실행 실패: ${e?.code || e?.message}` };
+}
 
 /** PATH 에서 실행 파일을 찾는다 (Windows 는 PATHEXT 고려). 없으면 null. */
 export function which(command, env = process.env) {
@@ -123,7 +139,7 @@ export function createClaudeStreamParser({ onChunk, onActivity, cwd }) {
       buffer = '';
       const joined = assistantTexts.join('\n\n');
       // 최종 result 는 마지막 메시지뿐이다. 프로토콜 태그가 앞선 메시지에만 있으면 전체를 쓴다.
-      const hasTag = (t) => /\[(CHAT|TASK_CLAIM|PLAN|REVIEW|REPORT|FILE_EDIT|STATUS)\b/.test(t || '');
+      const hasTag = (t) => /\[(CHAT|TASK_CLAIM|PLAN|REVIEW|REPORT|GOAL|FILE_EDIT|STATUS)\b/.test(t || '');
       let text = result ?? joined;
       if (!hasTag(result) && hasTag(joined)) text = joined;
       if (!text && stray.length) text = stray.join('\n');
@@ -182,7 +198,7 @@ export function runCli(spec, { prompt, cwd, signal, timeoutMs = 900000, onChunk,
           spawn(`"${spec.resolved}"`, args, { cwd, env: childEnv, shell: true, windowsHide: true })
         : spawn(spec.resolved, args, { cwd, env: childEnv, windowsHide: true, detached: !IS_WIN });
     } catch (e) {
-      resolve({ ok: false, text: '', error: `${spec.command} 실행 실패: ${e.message}` });
+      resolve(spawnFailure(spec.command, e));
       return;
     }
 
@@ -193,6 +209,7 @@ export function runCli(spec, { prompt, cwd, signal, timeoutMs = 900000, onChunk,
     let stderr = '';
     let settled = false;
     let reason = null;
+    let spawnError = null;
 
     const finish = (code) => {
       if (settled) return;
@@ -201,6 +218,7 @@ export function runCli(spec, { prompt, cwd, signal, timeoutMs = 900000, onChunk,
       signal?.removeEventListener('abort', onAbort);
       const { text, isError } = parser.finish();
       const errTail = stripAnsi(stderr).trim().split('\n').slice(-12).join('\n');
+      if (spawnError) return resolve(spawnFailure(spec.command, spawnError));
       if (reason) return resolve({ ok: false, text, error: reason, code });
       if (code !== 0 || isError) {
         return resolve({
@@ -238,7 +256,7 @@ export function runCli(spec, { prompt, cwd, signal, timeoutMs = 900000, onChunk,
       if (line) onActivity?.(line.slice(0, 200));
     });
     child.on('error', (e) => {
-      reason = reason || `${spec.command} 실행 실패: ${e.message}`;
+      if (!reason) spawnError = e;
       finish(-1);
     });
     child.on('close', (code) => finish(code ?? -1));
@@ -249,11 +267,14 @@ export function runCli(spec, { prompt, cwd, signal, timeoutMs = 900000, onChunk,
   });
 }
 
-function buildSpec(candidate, resolved, profile) {
+function buildSpec(candidate, resolved, profile, model = candidate.model || null) {
+  const modelArgs = model ? [candidate.modelFlag || '--model', model] : [];
   return {
     command: candidate.command,
     resolved,
-    args: [...(candidate.args || []), ...(candidate.profiles?.[profile] || [])],
+    model,
+    multiModel: candidate.multiModel || null,
+    args: [...(candidate.args || []), ...modelArgs, ...(candidate.profiles?.[profile] || [])],
     argsTail: [...(candidate.argsTail || [])], // 위치 인자(예: stdin 을 뜻하는 '-')는 항상 맨 뒤
     addDirFlag: candidate.addDirFlag || null,
     prompt: candidate.prompt || 'stdin',
@@ -263,11 +284,25 @@ function buildSpec(candidate, resolved, profile) {
 }
 
 function cliBackend(spec, extra = {}) {
+  const agy = spec.multiModel === 'agy';
+  const group = agy ? agyGroupOf(spec.model) : null;
   return {
     kind: 'cli',
+    id: `${spec.resolved}|${spec.model || ''}`,
     command: spec.command,
     path: spec.resolved,
+    model: spec.model,
+    display: spec.model ? `${spec.command} · ${spec.model}` : spec.command,
     agentic: spec.agentic,
+    // agy 는 모델 묶음(Gemini / Claude·GPT)마다 사용 한도가 따로다
+    ...(agy
+      ? {
+          quotaKey: `${spec.resolved}#${group}`,
+          quotaLabel: `${spec.command} (${AGY_GROUP_LABEL[group]})`,
+          quotaGroup: group,
+          probeQuota: () => agyUsage(spec.resolved),
+        }
+      : {}),
     ...extra,
     run: (req) => runCli(spec, req),
   };
@@ -278,9 +313,19 @@ function cliBackend(spec, extra = {}) {
  * 설치된 CLI → 없으면 config.fallback 에 따라 대행/mock/제외.
  * 같은 좌석에 설치된 나머지 후보 CLI 는 `alternates` 로 보관해, 주 CLI 가 사용 한도에 걸리면 먼저 투입한다.
  */
-export function resolveBackends(config, { env = process.env } = {}) {
+export function resolveBackends(config, { env = process.env, agyModels = null } = {}) {
   const backends = {};
   const missing = [];
+  // agy 처럼 여러 회사 모델을 돌릴 수 있는 CLI — 각 좌석에 "같은 회사 모델로 돌리는 agy" 후보를 덧붙인다
+  let multi = null;
+  for (const agent of Object.values(config.agents)) {
+    for (const c of agent.candidates || []) {
+      if (!multi && c.multiModel) {
+        const resolved = which(c.command, env);
+        if (resolved) multi = { candidate: c, resolved };
+      }
+    }
+  }
   for (const [id, agent] of Object.entries(config.agents)) {
     if (config.forceMock) {
       backends[id] = createMockBackend(id);
@@ -288,13 +333,18 @@ export function resolveBackends(config, { env = process.env } = {}) {
     }
     const found = [];
     const seen = new Set();
+    const push = (candidate, resolved, model) => {
+      const b = cliBackend(buildSpec(candidate, resolved, config.permissionProfile, model));
+      if (seen.has(b.id)) return;
+      seen.add(b.id);
+      found.push(b);
+    };
     for (const candidate of agent.candidates || []) {
       const resolved = which(candidate.command, env);
-      if (resolved && !seen.has(resolved)) {
-        seen.add(resolved);
-        found.push(cliBackend(buildSpec(candidate, resolved, config.permissionProfile)));
-      }
+      if (resolved) push(candidate, resolved);
     }
+    const model = multi && pickAgyModel(agyModels, id, config.agyModels?.[id] ?? false);
+    if (model) push(multi.candidate, multi.resolved, model);
     if (found.length) backends[id] = { ...found[0], alternates: found.slice(1) };
     else missing.push(id);
   }
@@ -329,7 +379,10 @@ export function describeBackends(config, backends) {
       vendor: agent.vendor,
       kind: b.kind,
       command: b.command || null,
-      alternates: (b.alternates || []).map((x) => x.command),
+      model: b.model || null,
+      quotaKey: b.quotaKey || b.path || b.command || null,
+      display: b.display || b.command || null,
+      alternates: (b.alternates || []).map((x) => x.display || x.command),
       agentic: Boolean(b.agentic),
       substitutedBy: b.substitutedBy || null,
       note: b.note || null,

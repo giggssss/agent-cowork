@@ -66,6 +66,14 @@ export function parseResetAt(text, now = new Date()) {
     }
   }
 
+  // "Resets in 3h17m11s" · "try again in 1h 5m" (단위가 여러 개 붙은 형태)
+  const compound = s.match(/(?:try again|retry|resets?|available again)\s+(?:in|after)\s+((?:\d+\s*[dhms]\s*){2,})/i);
+  if (compound) {
+    let ms = 0;
+    for (const [, n, u] of compound[1].matchAll(/(\d+)\s*([dhms])/gi)) ms += Number(n) * UNIT_MS[u.toLowerCase()];
+    if (ms > 0) return base + ms;
+  }
+
   const rel =
     s.match(/(?:try again|retry|resets?|available again)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i) ||
     s.match(/(\d+(?:\.\d+)?)\s*(초|분|시간|일)\s*(?:후|뒤)/);
@@ -92,6 +100,24 @@ export class QuotaTracker {
     return backend?.quotaKey || backend?.path || backend?.command || null;
   }
 
+  /** 사용량 조회(agy usage 등)로 미리 알아낸 소진 상태를 기록한다. 이미 더 늦은 시각이 있으면 유지. */
+  markUntil(backend, until, message = '') {
+    const key = QuotaTracker.keyOf(backend);
+    const now = this.now();
+    if (!key || !(until > now)) return null;
+    const prev = this.map.get(key);
+    if (prev && prev.until >= until) return prev;
+    const entry = { key, command: backend.command, label: backend.quotaLabel || backend.command, since: now, until, exact: true, message };
+    this.map.set(key, entry);
+    return entry;
+  }
+
+  /** 사용량 조회에서 한도가 남아 있다고 나온 키는 제외를 푼다 */
+  release(backend) {
+    const key = QuotaTracker.keyOf(backend);
+    if (key) this.map.delete(key);
+  }
+
   /** 한도 도달 기록. 재설정 시각을 모르면 기본 대기 시간을 쓴다. */
   mark(backend, errorText) {
     const key = QuotaTracker.keyOf(backend);
@@ -101,6 +127,7 @@ export class QuotaTracker {
     const entry = {
       key,
       command: backend.command,
+      label: backend.quotaLabel || backend.command,
       since: now,
       until: parsed && parsed > now ? parsed : now + this.cooldownMs,
       exact: Boolean(parsed && parsed > now),

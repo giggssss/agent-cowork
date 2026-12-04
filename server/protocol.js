@@ -28,7 +28,7 @@ export function stripAnsi(text) {
   return out.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
 }
 
-const BLOCK_TAGS = ['CHAT', 'TASK_CLAIM', 'PLAN', 'REVIEW', 'REPORT'];
+const BLOCK_TAGS = ['CHAT', 'TASK_CLAIM', 'PLAN', 'REVIEW', 'REPORT', 'GOAL'];
 const TAG_RE = new RegExp(
   `^[ \\t]*(?:\\*\\*|#+[ \\t]*)?\\[(${BLOCK_TAGS.join('|')})\\](?:\\*\\*)?[ \\t]*`,
   'gm',
@@ -116,6 +116,7 @@ export function parseAgentOutput(raw) {
   let plan = null;
   let planError = null;
   let report = null;
+  let goal = null;
   for (const seg of segments) {
     // 세그먼트 안의 FILE_EDIT 자리표시자를 순서대로 풀어낸다
     let last = 0;
@@ -130,6 +131,7 @@ export function parseAgentOutput(raw) {
         block.valid = Boolean(parsed);
       }
       if (seg.type === 'report') report = report ? `${report}\n\n${body}` : body;
+      if (seg.type === 'goal') goal = unfence(body).trim(); // 기획 대화에서 정리한 발주 목표 (마지막 것이 유효)
       blocks.push(block);
     };
     PLACEHOLDER_RE.lastIndex = 0;
@@ -149,7 +151,7 @@ export function parseAgentOutput(raw) {
     .join('\n');
   const mentions = [...new Set([...plain.matchAll(/@([A-Za-z][\w-]*)/g)].map((x) => x[1].toLowerCase()))];
 
-  return { blocks, status, plan, planError, report, fileEdits, mentions };
+  return { blocks, status, plan, planError, report, goal, fileEdits, mentions };
 }
 
 /** 히스토리/로그용: FILE_EDIT 본문을 생략한 텍스트 */

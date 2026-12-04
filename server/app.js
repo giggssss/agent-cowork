@@ -10,18 +10,21 @@ import { Blackboard } from './blackboard.js';
 import { LockManager } from './locks.js';
 import { WorkspaceWatcher, listTree } from './watcher.js';
 import { Orchestrator } from './orchestrator.js';
-import { resolveBackends, describeBackends } from './cli.js';
+import { resolveBackends, describeBackends, which } from './cli.js';
+import { listAgyModels } from './agy.js';
 import { resolveInWorkspace } from './paths.js';
 import { checkWorkDir, createProjectDir, describeProject, isSameDir, listProjects, pickFolder as pickFolderDialog, ProjectSettings } from './projects.js';
 
 const HELP = `**사용할 수 있는 명령**
 - \`/new <프로젝트 목표>\` — **새 폴더**에서 새 프로젝트 시작 (이전 결과물과 섞이지 않음)
-- \`/goal <프로젝트 목표>\` — 지금 프로젝트 폴더에서 새 목표로 다시 발주 (예: \`/goal 반응형 포모도로 타이머 웹앱 만들어줘\`)
+- 그냥 메시지 (실행 전) — **기획 대화**: 무엇을 만들지 편하게 말하면 기획 담당이 질문하며 발주서([GOAL])를 정리합니다
+- \`/goal <프로젝트 목표>\` — 지금 프로젝트 폴더에서 새 목표로 발주 (예: \`/goal 반응형 포모도로 타이머 웹앱 만들어줘\`). 목표 없이 \`/goal\` 만 입력하면 기획 대화에서 정리된 초안으로 발주
+- 📜 **실행 기록** 버튼 — 새 목표를 발주하기 전의 이전 대화를 다시 보기
 - \`/open <폴더 경로>\` — 그 폴더를 작업 폴더로 열기 (예: \`/open ~/Documents/my-app\`)
 - \`/projects\` — 프로젝트 목록 (화면 위쪽 **📂 프로젝트** 버튼으로 전환·새로 만들기)
 - \`/pause\` · \`/resume\` — 일시정지 / 재개 (진행 중인 턴이 끝난 뒤 멈춤)
 - \`/stop\` — 즉시 중단 (실행 중인 CLI 프로세스 종료)
-- 그 외 메시지 — 진행 중인 팀 대화에 끼어들기 (다음 턴부터 모든 에이전트에게 최우선 지시로 전달)`;
+- 그 외 메시지 (실행 중) — 진행 중인 팀 대화에 끼어들기 (다음 턴부터 모든 에이전트에게 최우선 지시로 전달)`;
 
 /** 브라우저의 교차 출처 요청으로 로컬 에이전트를 조종하지 못하게 한다 (CSRF 방어). */
 export function isAllowedOrigin(origin) {
@@ -59,6 +62,43 @@ const STATUS_LABEL = {
   interrupted: '중단됨 (서버 재시작)',
 };
 
+/**
+ * agy 가 실행할 수 있는 모델 목록. stateDir 에 하루 동안 캐시하고, 캐시가 있으면 바로 쓰고 뒤에서 갱신한다.
+ * (목록 조회는 네트워크를 거치므로 서버 시작을 오래 붙잡지 않는다)
+ */
+export async function loadAgyModels(config, { env = process.env, list = listAgyModels } = {}) {
+  if (config.forceMock || !Object.values(config.agyModels || {}).some(Boolean)) return null;
+  const candidate = Object.values(config.agents)
+    .flatMap((a) => a.candidates || [])
+    .find((c) => c.multiModel);
+  const bin = candidate && which(candidate.command, env);
+  if (!bin) return null;
+  const file = config.stateDir ? path.join(config.stateDir, 'agy-models.json') : null;
+  let cached = null;
+  try {
+    cached = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    /* 캐시 없음 */
+  }
+  const refresh = async () => {
+    const models = await list(bin);
+    if (models?.length && file) {
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, `${JSON.stringify({ at: Date.now(), models }, null, 2)}\n`);
+      } catch {
+        /* 캐시 실패는 무시 */
+      }
+    }
+    return models;
+  };
+  if (Array.isArray(cached?.models) && cached.models.length) {
+    if (!(Date.now() - (cached.at || 0) < 86400000)) refresh().catch(() => {});
+    return cached.models;
+  }
+  return (await refresh().catch(() => null)) || null;
+}
+
 export const FILE_MANAGER_NAME = { darwin: 'Finder', win32: '탐색기' }[process.platform] || '파일 관리자';
 
 export async function createApp(
@@ -74,7 +114,7 @@ export async function createApp(
   /** 사용자가 지정한 폴더 검사: 시스템 폴더·홈 폴더 자체·앱 소스 폴더(기본 작업 폴더·프로젝트 위치 제외)는 거부 */
   const checkDir = (p) => checkWorkDir(p, { appRoot: ROOT, allowed: [defaultWorkspace, config.projectsDir] });
   fs.mkdirSync(config.workspace, { recursive: true });
-  const backends = injected || resolveBackends(config);
+  const backends = injected || resolveBackends(config, { agyModels: await loadAgyModels(config) });
   const agentNames = Object.fromEntries(Object.entries(config.agents).map(([id, a]) => [id, a.name]));
 
   // 작업 폴더 하나에 딸린 구성요소. 프로젝트를 바꾸면 통째로 새로 만든다.
@@ -86,6 +126,7 @@ export async function createApp(
   };
   let { blackboard, locks, watcher } = openWorkspace(config.workspace);
   const orchestrator = new Orchestrator({ config, backends, blackboard, locks, watcher });
+  if (!injected) orchestrator.refreshQuota({ force: true }).catch(() => {}); // 화면에 남은 한도 표시
 
   const agentsInfo = () => describeBackends(config, backends);
   const meta = () => ({
@@ -107,20 +148,19 @@ export async function createApp(
     if (text.length > 20000) throw new Error('메시지가 너무 깁니다 (최대 20000자)');
     const cmd = text.match(/^\/(\w+)(?:\s+([\s\S]*))?$/);
     if (!cmd) {
-      orchestrator.userMessage(text);
-      if (!orchestrator.isBusy()) {
-        orchestrator.system('진행 중인 프로젝트가 없습니다. `/goal <목표>` 로 발주하세요.');
-      }
+      // 실행 중이면 팀에게 개입 메시지, 아니면 기획 담당과 대화하며 목표를 정리한다
+      if (orchestrator.isBusy()) orchestrator.userMessage(text);
+      else orchestrator.brief(text);
       return { ok: true };
     }
     const [, name, arg = ''] = cmd;
     switch (name.toLowerCase()) {
       case 'goal':
-        return { ok: true, runId: orchestrator.startGoal(arg) };
+        return { ok: true, runId: orchestrator.startGoal(arg) }; // 비워 두면 기획 대화에서 정리된 초안으로 발주
       case 'new':
-        if (!arg.trim()) throw new Error('목표를 함께 입력하세요. 예: /new 포모도로 타이머 웹앱 만들어줘');
+        if (!arg.trim() && !orchestrator.state.goalDraft) throw new Error('목표를 함께 입력하세요. 예: /new 포모도로 타이머 웹앱 만들어줘');
         if (orchestrator.isBusy()) throw new Error('진행 중인 작업이 있습니다. /stop 으로 중단한 뒤 다시 시도하거나, 📂 프로젝트 버튼에서 "중단하고 시작"을 누르세요.');
-        return newProject({ goal: arg });
+        return newProject({ goal: arg.trim() || orchestrator.state.goalDraft });
       case 'open':
         if (!arg.trim()) throw new Error('열 폴더 경로를 입력하세요. 예: /open ~/Documents/my-app');
         if (orchestrator.isBusy()) throw new Error('진행 중인 작업이 있습니다. /stop 으로 중단한 뒤 다시 시도하세요.');
@@ -272,6 +312,13 @@ export async function createApp(
   });
   app.get('/api/snapshot', (req, res) => res.json({ ...orchestrator.snapshot(), meta: meta() }));
   app.get('/api/tree', (req, res) => res.json({ tree: listTree(config.workspace) }));
+  // 이전 실행 기록 (새 목표를 발주하면 그 전 대화는 .agency/runs/<id>/ 로 보관된다)
+  app.get('/api/runs', (req, res) => res.json({ runs: orchestrator.blackboard.listRuns() }));
+  app.get('/api/runs/:id', (req, res) => {
+    const run = orchestrator.blackboard.readRun(req.params.id);
+    if (!run) return res.status(404).json({ error: '그 실행 기록을 찾을 수 없습니다' });
+    res.json(run);
+  });
   app.get('/api/file', (req, res) => {
     try {
       const { abs, rel } = resolveInWorkspace(config.workspace, String(req.query.path || ''), { allowAgency: true });

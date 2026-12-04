@@ -22,6 +22,12 @@ export const DEFAULT_CONFIG = {
   // skip       : 해당 좌석을 팀에서 제외
   fallback: 'substitute',
 
+  // Antigravity CLI(agy) 는 Gemini 외에 Claude·GPT 모델도 실행하며, 사용 한도가 "Gemini 모델" 과
+  // "Claude·GPT 모델" 로 따로다. 각 좌석에 같은 회사 모델을 agy 로 돌리는 후보를 덧붙여, 그 좌석의 전용 CLI 가
+  // 사용 한도에 걸리거나 설치되어 있지 않으면 같은 회사 모델로 이어 간다.
+  //   'auto' = `agy models` 목록에서 자동 선택 · '<모델 ID>' = 직접 지정 · false = 사용 안 함
+  agyModels: { claude: 'auto', gpt: 'auto' },
+
   // 발언 순서 (Phase 1 토론, Phase 3 리뷰)
   speakingOrder: ['gemini', 'claude', 'gpt'],
 
@@ -104,6 +110,7 @@ export const DEFAULT_CONFIG = {
         // 모델은 agy 의 기본값을 따른다. 고정하려면 args 에 '--model', '<id>' 를 추가 (`agy models` 로 확인).
         {
           command: 'agy',
+          multiModel: 'agy', // --model 로 Claude·GPT 모델도 실행 가능 (아래 agyModels 참고)
           args: ['-p', '{prompt}'],
           profiles: {
             safe: ['--mode', 'accept-edits'],

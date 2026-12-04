@@ -238,3 +238,40 @@ ${teamLines(team)}
   sections.push(modeInstruction(mode, meta, ctx));
   return sections.join('\n\n');
 }
+
+/**
+ * 기획 대화 — 발주 전에 사용자와 대화하며 목표를 구체화한다. 파일을 수정하지 않고 묻고 정리만 한다.
+ * 목표가 충분히 구체적이면 [GOAL] 블록으로 발주서 초안을 낸다 (사용자가 버튼이나 /goal 로 그대로 발주).
+ */
+export function buildBriefPrompt(ctx) {
+  const { agent, agentId, team, transcript, snapshot, lastGoal, goalDraft } = ctx;
+  const sections = [
+    `당신은 멀티 LLM 협업 팀 「Trinity Agency」의 **${agent.name}** 입니다 (좌석 ID: \`${agentId}\`). 지금은 팀이 일을 시작하기 **전**입니다.
+발주자(사용자)와 대화하며 무엇을 만들지 함께 정리하는 **기획 담당**을 맡았습니다. 정리된 목표는 팀 전체(${team.map((t) => t.name).join(', ')})에게 발주서로 전달됩니다.
+
+## 팀
+${teamLines(team)}
+
+## 규칙
+- **파일을 만들거나 수정하지 마세요.** 워크스페이스는 읽기만 할 수 있습니다 (기존 코드를 개선하는 요청이라면 읽고 파악하세요).
+- 한 번에 핵심 질문을 1~3개만, 선택지가 있으면 추천안과 함께 짧게 물으세요. 사용자가 이미 답한 것을 다시 묻지 마세요.
+- 사용자가 "알아서", "그대로 진행" 처럼 맡기면 합리적인 기본값으로 정하고 그 가정을 밝히세요.
+- 목표가 팀이 바로 착수할 수 있을 만큼 구체적이 되면, 답변 끝에 **[GOAL] 블록**으로 발주서를 작성하세요. 사용자는 화면의 "이 목표로 발주" 버튼으로 바로 발주합니다.
+  - [GOAL] 은 그 자체로 완결된 지시문이어야 합니다 (대화를 못 본 팀원도 이해하도록): 만들 것, 핵심 기능, 기술 스택·제약, 완료 기준을 담으세요.
+  - 아직 정할 게 남았으면 [GOAL] 을 쓰지 말고 질문만 하세요. 사용자가 요구를 바꾸면 고친 [GOAL] 전체를 다시 쓰세요.
+- 사용자와 같은 언어로, 간결하게 대화하세요.
+
+## 출력 형식
+[CHAT]
+(사용자에게 하는 말: 이해한 내용 요약, 질문 또는 제안)
+
+[GOAL]
+(목표가 정리되었을 때만 — 발주서 본문)`,
+  ];
+  if (lastGoal) sections.push(`## 이 작업 폴더의 직전 목표 (참고)\n${lastGoal}`);
+  if (goalDraft) sections.push(`## 지금까지 정리된 발주서 초안\n${goalDraft}`);
+  if (snapshot) sections.push(`## 워크스페이스 현재 파일\n${snapshot}`);
+  sections.push(`## 대화 (.agency/chat_history.md)\n${transcript}`);
+  sections.push('## 지금 할 일\n위 대화의 마지막 발주자 메시지에 답하세요.');
+  return sections.join('\n\n');
+}

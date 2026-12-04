@@ -33,12 +33,13 @@ for (const a of instance.agentsInfo()) {
   const how =
     a.kind === 'cli'
       ? a.substitutedBy
-        ? `대행 (${a.command} CLI)`
-        : `${a.command} CLI`
+        ? `대행 (${a.display || a.command} CLI)`
+        : `${a.display || a.command} CLI`
       : a.kind === 'mock'
         ? 'mock 에이전트'
         : '제외됨';
-  console.log(`    - ${a.name.padEnd(7)} ${how}${a.note ? `  · ${a.note}` : ''}`);
+  const backup = a.alternates?.length ? `  · 한도 시 ${a.alternates.join(', ')}` : '';
+  console.log(`    - ${a.name.padEnd(7)} ${how}${backup}${a.note ? `  · ${a.note}` : ''}`);
 }
 console.log(`\n  브라우저에서 위 주소를 열고 "/goal <목표>" 를 입력하세요. (종료: Ctrl+C)\n`);
 

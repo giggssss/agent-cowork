@@ -9,7 +9,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { parseAgentOutput, normalizePlan, elideFileEdits } from './protocol.js';
-import { buildPrompt, workspaceSnapshot } from './prompts.js';
+import { buildBriefPrompt, buildPrompt, workspaceSnapshot } from './prompts.js';
 import { resolveInWorkspace } from './paths.js';
 import { WORKSPACE_LOCK } from './locks.js';
 import { listTree } from './watcher.js';
@@ -43,6 +43,7 @@ function idleState() {
     phaseName: '',
     runId: null,
     goal: null,
+    goalDraft: null, // 기획 대화에서 정리된 발주서 초안 ([GOAL] 블록)
     round: 0,
     reviewLoop: 0,
     active: [],
@@ -106,6 +107,8 @@ export class Orchestrator extends EventEmitter {
   /** 다른 작업 폴더(프로젝트)로 전환한다. 진행 중이면 거부. */
   attachWorkspace({ workspace, blackboard, locks, watcher = null }) {
     if (this.isBusy()) throw new Error('진행 중인 작업이 있어 프로젝트를 바꿀 수 없습니다. 먼저 중단하세요.');
+    this.briefPending = false;
+    this.briefAbort?.abort(); // 이전 폴더의 기획 대화는 멈춘다
     Object.assign(this, { workspace, blackboard, locks, watcher });
     this.#restore();
   }
@@ -143,7 +146,8 @@ export class Orchestrator extends EventEmitter {
     const seen = new Set();
     const add = (backend, seatId) => {
       if (!backend || backend.kind === 'none') return;
-      const key = QuotaTracker.keyOf(backend) || backend;
+      // 같은 CLI 라도 모델이 다르면(agy · Gemini / agy · Claude) 다른 후보다
+      const key = backend.id || QuotaTracker.keyOf(backend) || backend;
       if (seen.has(key)) return;
       seen.add(key);
       out.push({ backend, seatId });
@@ -167,11 +171,53 @@ export class Orchestrator extends EventEmitter {
 
   cliLabel({ backend, seatId }) {
     const seat = this.config.agents[seatId]?.name || seatId;
-    return backend.command ? `${seat} CLI(${backend.command})` : seat;
+    const cli = backend.display || backend.command;
+    return cli ? `${seat} CLI(${cli})` : seat;
   }
 
   quotaState() {
-    return this.quota.list().map(({ command, until, exact }) => ({ command, until, exact }));
+    return this.quota.list().map(({ key, command, label, until, exact }) => ({ key, command, label: label || command, until, exact }));
+  }
+
+  /** 모든 좌석의 CLI 후보 (중복 없이) */
+  allBackends() {
+    const out = new Map();
+    for (const b of Object.values(this.backends)) {
+      for (const x of [b, ...(b?.alternates || [])]) if (x?.kind === 'cli') out.set(x.id || x.path || x.command, x);
+    }
+    return [...out.values()];
+  }
+
+  /**
+   * 남은 사용 한도를 조회할 수 있는 CLI(agy usage)에 미리 물어, 이미 바닥난 묶음은 첫 턴부터 건너뛴다.
+   * 한도가 남았다고 나오면 이전에 걸어 둔 제외도 푼다. 5분에 한 번만 조회한다.
+   */
+  async refreshQuota({ force = false } = {}) {
+    if (!force && Date.now() - (this.quotaCheckedAt || 0) < 5 * 60000) return [];
+    this.quotaCheckedAt = Date.now();
+    const byCli = new Map();
+    for (const b of this.allBackends()) {
+      if (!b.probeQuota) continue;
+      if (!byCli.has(b.path)) byCli.set(b.path, []);
+      byCli.get(b.path).push(b);
+    }
+    const marked = [];
+    await Promise.all(
+      [...byCli.values()].map(async (list) => {
+        const usage = await list[0].probeQuota().catch(() => null);
+        if (!usage) return;
+        for (const b of list) {
+          const g = usage[b.quotaGroup];
+          if (!g) continue;
+          if (g.exhausted) {
+            const e = this.quota.markUntil(b, g.until, `${b.quotaLabel} 남은 한도 0%`);
+            if (e && !marked.includes(e)) marked.push(e);
+          } else this.quota.release(b);
+        }
+      }),
+    );
+    this.setState({ quota: this.quotaState() });
+    return marked;
   }
 
   broadcast(type, payload = {}) {
@@ -257,16 +303,21 @@ export class Orchestrator extends EventEmitter {
   }
 
   stop() {
-    if (!this.isBusy()) return false;
+    if (!this.isBusy()) {
+      if (!this.briefing) return false;
+      this.briefPending = false;
+      this.briefAbort?.abort(); // 기획 대화 응답 중단
+      return true;
+    }
     this.abort?.abort();
     for (const w of this.resumeWaiters.splice(0)) w();
     return true;
   }
 
   /** 턴 사이의 관문: 중단되었으면 예외, 일시정지면 재개될 때까지 대기 */
-  async gate() {
+  async gate(signal = this.abort?.signal) {
     for (;;) {
-      if (this.abort?.signal.aborted) throw new StopError();
+      if (signal?.aborted) throw new StopError();
       if (this.state.status !== 'paused') return;
       await new Promise((r) => this.resumeWaiters.push(r));
     }
@@ -310,8 +361,9 @@ export class Orchestrator extends EventEmitter {
     }));
   }
 
-  async turn(agentId, mode, meta = {}, { lockOwner } = {}) {
-    await this.gate();
+  async turn(agentId, mode, meta = {}, { lockOwner, signal: turnSignal } = {}) {
+    const signal = turnSignal || this.abort?.signal;
+    await this.gate(signal);
     const agent = this.config.agents[agentId];
     const own = this.backends[agentId];
     const writing = WRITE_MODES.has(mode);
@@ -359,7 +411,17 @@ export class Orchestrator extends EventEmitter {
       this.broadcast('turn_start', { turn: info });
 
       const tree = listTree(this.workspace);
-      const prompt = buildPrompt({
+      const prompt = mode === 'brief'
+        ? buildBriefPrompt({
+            agent,
+            agentId,
+            team: this.team,
+            transcript: this.blackboard.recentTranscript(this.limits.maxContextChars),
+            snapshot: workspaceSnapshot(this.workspace, tree, { withContents: false }),
+            lastGoal: this.state.goal,
+            goalDraft: this.state.goalDraft,
+          })
+        : buildPrompt({
         agent,
         agentId,
         agentic: backend.agentic,
@@ -384,7 +446,7 @@ export class Orchestrator extends EventEmitter {
           prompt,
           meta: { ...meta, mode, agentId, goal: this.state.goal },
           cwd: this.workspace,
-          signal: this.abort?.signal,
+          signal,
           timeoutMs: this.limits.turnTimeoutSec * 1000,
           onChunk: (text) => {
             info.text += text;
@@ -411,8 +473,10 @@ export class Orchestrator extends EventEmitter {
       this.setState({ active: this.activeList() });
       this.broadcast('turn_end', { turnId, agentId, ok: res.ok });
 
-      if (this.abort?.signal.aborted) throw new StopError();
+      if (signal?.aborted) throw new StopError();
       if (res.ok && res.text.trim()) break;
+      // 프로세스를 만들 수 없는 상태(파일 핸들 고갈 등)는 어떤 CLI 로 넘겨도 똑같이 실패한다 → 실행을 바로 멈춘다
+      if (res.systemError) throw new Error(res.error);
 
       // 사용 한도 도달 → 재시도하지 않고 그 CLI 를 재설정 시각까지 제외한 뒤, 다음 후보로 같은 턴을 즉시 다시 실행
       const errText = `${res.error || ''}\n${res.text || ''}`;
@@ -487,6 +551,8 @@ export class Orchestrator extends EventEmitter {
             : null,
       backup: isBackup || undefined,
       session: meta.session && (this.limits.sessionsPerAgent ?? 1) > 1 ? meta.session : undefined,
+      brief: mode === 'brief' || undefined,
+      goalDraft: mode === 'brief' && parsed.goal ? parsed.goal : undefined,
     });
     const failedEdits = editResults.filter((r) => !r.applied && writing);
     if (failedEdits.length) {
@@ -500,14 +566,73 @@ export class Orchestrator extends EventEmitter {
 
   // ───────────────────────── 실행 ─────────────────────────
 
+  // ───────────────────────── 기획 대화 (발주 전) ─────────────────────────
+
+  /** 기획 대화를 맡을 좌석: config.briefAgent → Claude → GPT → Gemini 중 쓸 수 있는 CLI 가 있는 첫 좌석 */
+  briefAgentId() {
+    const order = [this.config.briefAgent, 'claude', 'gpt', 'gemini', ...this.agentIds].filter((id) => this.agentIds.includes(id));
+    return order.find((id) => this.pickBackend(id)) || order[0];
+  }
+
+  /** 발주 전 대화: 사용자의 메시지에 기획 담당이 답하며 목표를 구체화한다. 답을 기다리는 중에 온 메시지는 이어서 처리. */
+  brief(text) {
+    if (this.isBusy()) throw new Error('진행 중인 실행이 있습니다');
+    const msg = this.post({ kind: 'user', text, brief: true });
+    this.briefPending = true;
+    if (!this.briefing) {
+      this.briefing = this.#briefLoop().finally(() => {
+        this.briefing = null;
+      });
+    }
+    return msg;
+  }
+
+  async #briefLoop() {
+    while (this.briefPending && !this.isBusy()) {
+      this.briefPending = false;
+      this.briefAbort = new AbortController();
+      try {
+        const userText = [...this.blackboard.messages].reverse().find((m) => m.kind === 'user' && m.brief)?.text || '';
+        const res = await this.turn(this.briefAgentId(), 'brief', { userText }, { signal: this.briefAbort.signal });
+        if (res.ok && res.parsed.goal) this.setState({ goalDraft: res.parsed.goal });
+      } catch (e) {
+        if (!(e instanceof StopError)) this.system(`⚠ 기획 대화 응답 실패: ${e.message}`, { level: 'error' });
+        break;
+      } finally {
+        this.briefAbort = null;
+      }
+    }
+  }
+
+  /** 마지막 실행 이후에 이어진 기획 대화 메시지 — 새 실행의 기록으로 옮긴다 */
+  #briefTail() {
+    const msgs = this.blackboard.messages;
+    let lastGoal = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].isGoal) {
+        lastGoal = i;
+        break;
+      }
+    }
+    const first = msgs.findIndex((m, i) => i > lastGoal && m.brief);
+    return first < 0 ? [] : msgs.slice(first);
+  }
+
   startGoal(goal) {
-    const text = String(goal || '').trim();
-    if (!text) throw new Error('목표가 비어 있습니다. 예: /goal 반응형 포모도로 타이머 웹앱 만들어줘');
+    const text = String(goal || '').trim() || this.state.goalDraft?.trim() || '';
+    if (!text) {
+      throw new Error('목표가 비어 있습니다. 예: /goal 반응형 포모도로 타이머 웹앱 만들어줘 — 또는 먼저 채팅으로 무엇을 만들지 이야기하면 목표를 함께 정리해 드립니다.');
+    }
     if (this.isBusy()) throw new Error('이미 진행 중인 목표가 있습니다. 끝나기를 기다리거나 /stop 으로 중단하세요.');
     if (!this.agentIds.length) throw new Error('사용 가능한 에이전트가 없습니다. CLI 설치 상태를 확인하세요 (npm run doctor).');
 
+    // 답을 기다리던 기획 대화는 멈추고, 그 대화는 새 실행의 기록 맨 앞으로 가져간다
+    this.briefPending = false;
+    this.briefAbort?.abort();
+    const carry = this.#briefTail();
+
     fs.mkdirSync(this.workspace, { recursive: true });
-    this.blackboard.archiveRun(this.state.runId);
+    this.blackboard.archiveRun(this.state.runId, { carry });
     this.blackboard.init();
     this.locks.clearStale();
 
@@ -525,6 +650,7 @@ export class Orchestrator extends EventEmitter {
     };
     this.blackboard.writeGoal(text, runId);
     this.blackboard.writeState(this.state);
+    for (const m of carry) this.blackboard.append({ ...m, runId });
     this.broadcast('reset', this.snapshot());
     this.post({ kind: 'user', text: `/goal ${text}`, isGoal: true });
 
@@ -547,6 +673,7 @@ export class Orchestrator extends EventEmitter {
 
   async #run() {
     try {
+      if (this.allBackends().some((b) => b.probeQuota)) await this.#announceQuota();
       await this.#phase1();
       await this.#phase2();
       const consensus = await this.#phase3();
@@ -570,6 +697,24 @@ export class Orchestrator extends EventEmitter {
     }
   }
 
+  /** 시작 전에 남은 한도를 확인하고, 주 CLI 가 이미 바닥난 좌석은 누가 대신 맡는지 알린다 */
+  async #announceQuota() {
+    await this.refreshQuota({ force: true }).catch(() => []);
+    const lines = [];
+    for (const id of this.agentIds) {
+      const own = this.backends[id];
+      const entry = own?.kind === 'cli' ? this.quota.get(own) : null;
+      if (!entry) continue;
+      const pick = this.pickBackend(id);
+      lines.push(
+        `- ${this.config.agents[id].name}: ${entry.label || own.command} 한도 소진 (${formatClock(entry.until)} 재설정) → ${
+          pick ? `**${this.cliLabel(pick)}** 가 대신 맡습니다` : '대신할 CLI 가 없습니다'
+        }`,
+      );
+    }
+    if (lines.length) this.system(`⛽ 사용 한도 확인\n${lines.join('\n')}`, { level: 'warn', quota: true });
+  }
+
   enterPhase(phase) {
     this.setState({ phase, phaseName: PHASES[phase] });
     this.system(`━━ Phase ${phase}: ${PHASES[phase]} ━━`, { divider: true });
@@ -582,6 +727,8 @@ export class Orchestrator extends EventEmitter {
     const rounds = Math.max(1, this.limits.negotiationRounds);
     let draft = null;
     let agreed = new Set();
+    let answered = 0; // 응답에 성공한 턴 수 — 0 이면 아무도 일할 수 없는 상태
+    let lastError = null;
     const allAgreed = () => draft && order.every((id) => agreed.has(id));
 
     for (let round = 1; round <= rounds && !allAgreed(); round++) {
@@ -595,7 +742,11 @@ export class Orchestrator extends EventEmitter {
           isLastSpeaker: i === order.length - 1,
           draftPlan: draft,
         });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          lastError = res.error;
+          continue;
+        }
+        answered += 1;
         const proposed = normalizePlan(res.parsed.plan, order);
         if (proposed) {
           draft = { ...proposed, proposedBy: id };
@@ -612,12 +763,19 @@ export class Orchestrator extends EventEmitter {
       this.system('토론에서 유효한 [PLAN] 이 나오지 않아 분담표 정리를 요청합니다.');
       for (const id of order) {
         const res = await this.turn(id, 'plan_compile', {});
+        if (res.ok) answered += 1;
+        else lastError = res.error;
         const proposed = res.ok ? normalizePlan(res.parsed.plan, order) : null;
         if (proposed) {
           draft = { ...proposed, proposedBy: id };
           break;
         }
       }
+    }
+    if (!draft && !answered) {
+      throw new Error(
+        `에이전트가 한 명도 응답하지 않아 중단합니다. CLI 로그인·설치 상태를 확인하세요 (npm run doctor).${lastError ? `\n마지막 오류: ${lastError.slice(0, 500)}` : ''}`,
+      );
     }
     if (!draft) {
       const owner = order.find((id) => this.backends[id].agentic) || order[0];

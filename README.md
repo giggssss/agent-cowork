@@ -73,7 +73,9 @@ npm run app:mac:uninstall  # 앱과 로그인 항목 제거
 | GPT | `codex` (또는 텍스트 전용 `llm` / `sgpt`) | `npm i -g @openai/codex` → `codex login` |
 | Gemini | `gemini` (Gemini CLI) 또는 `agy` (Antigravity CLI) | `npm i -g @google/gemini-cli` / Antigravity 공식 설치 스크립트 |
 
-Gemini 좌석은 `gemini` 가 없으면 `agy` 를 사용합니다. `agy` 는 여러 회사의 모델을 고를 수 있으므로, 좌석의 모델을 고정하려면 설정의 `args` 에 `"--model", "<id>"` 를 추가하세요 (`agy models` 로 목록 확인).
+Gemini 좌석은 `gemini` 가 없으면 `agy` 를 사용합니다.
+
+**agy 로 Claude·GPT 모델도 쓰기.** Antigravity CLI(`agy`)는 Gemini 외에 Claude·GPT 모델도 실행할 수 있고, 사용 한도가 **"Gemini 모델"과 "Claude·GPT 모델"로 따로** 잡힙니다. 서버는 시작할 때 `agy models` 목록을 읽어(하루 캐시: `.trinity/agy-models.json`) Claude 좌석에 `agy · claude-opus-…` 같은 **같은 회사 모델 후보**를 덧붙입니다. 그래서 `claude` CLI 가 한도에 걸리거나 설치되어 있지 않아도 Claude 좌석은 다른 회사 모델이 아니라 agy 의 Claude 모델로 이어 갑니다 (GPT 모델이 목록에 있으면 GPT 좌석도 같은 방식). 모델을 직접 고르거나 끄려면 설정의 `agyModels` 를 바꾸세요 (`{ "claude": "claude-sonnet-5-5-high", "gpt": false }`).
 
 **CLI 가 없는 좌석은?** 기본 설정(`fallback: "substitute"`)에서는 설치된 CLI 가 그 좌석을 **대행**합니다. 예를 들어 `claude` 만 설치되어 있으면 Claude CLI 가 세 좌석을 모두 맡아 각각 독립된 호출로 토론·리뷰합니다. UI 와 대화록에는 항상 `대행` 으로 표시됩니다. 진짜 3-모델 협업을 하려면 세 CLI 를 모두 설치하세요.
 
@@ -82,10 +84,11 @@ Gemini 좌석은 `gemini` 가 없으면 `agy` 를 사용합니다. `agy` 는 여
 | 입력 | 동작 |
 | :-- | :-- |
 | `/new <목표>` | **새 폴더**에서 새 프로젝트 시작 (`projects/<날짜>-<이름>/`). 이전 결과물과 섞이지 않음 |
-| `/goal <목표>` | **지금 프로젝트 폴더**에서 새 목표로 다시 발주. 이전 실행의 메타데이터는 `.agency/runs/<id>/` 로 보관 |
+| 일반 메시지 (실행 전) | **기획 대화** — 기획 담당(기본: Claude 좌석)이 질문하며 요구사항을 정리하고, 충분히 구체적이면 **발주서 초안**(`[GOAL]`)을 냅니다. 초안 카드의 **▶ 이 목표로 발주** / **📂 새 폴더에서 발주** 버튼이나 `/goal`(목표 없이)로 바로 발주. 기획 대화는 새 실행의 기록 맨 앞으로 이어집니다 |
+| `/goal <목표>` | **지금 프로젝트 폴더**에서 새 목표로 다시 발주. 목표를 비우면 기획 대화의 초안으로 발주. 이전 실행의 대화·메타데이터는 `.agency/runs/<id>/` 로 보관되고, 채팅 위쪽 **📜 실행 기록** 에서 다시 볼 수 있습니다 |
 | `/open <경로>` | 그 폴더를 작업 폴더로 열기 (예: `/open ~/Documents/my-app`) |
 | `/projects` | 프로젝트 목록 |
-| 일반 메시지 | **끼어들기** — 다음 턴부터 모든 에이전트 프롬프트에 "발주자 개입 메시지(최우선 반영)" 로 주입 |
+| 일반 메시지 (실행 중) | **끼어들기** — 다음 턴부터 모든 에이전트 프롬프트에 "발주자 개입 메시지(최우선 반영)" 로 주입 |
 | `/pause` · `/resume` | 진행 중인 턴이 끝난 뒤 일시정지 / 재개 |
 | `/stop` | 즉시 중단 (실행 중인 CLI 프로세스 트리 종료) |
 | `/help` | 명령 목록 |
@@ -116,7 +119,8 @@ Phase 2 에서는 `limits.maxParallelTasks`(기본 4)개까지 Task 를 동시�
 
 CLI 가 구독·요금제의 **사용 한도**("You've hit your limit", `429 Too Many Requests`, `RESOURCE_EXHAUSTED`, `insufficient_quota` 등)로 실패하면, 재시도하지 않고 **같은 턴을 다른 CLI 가 즉시 이어받습니다.**
 
-1. 백업 순서는 ① 같은 좌석에 설치된 다른 후보 CLI(예: Gemini 좌석의 `gemini` → `agy`) → ② 다른 좌석의 CLI(발언 순서대로)입니다.
+1. 백업 순서는 ① 같은 좌석에 설치된 다른 후보 CLI(예: Gemini 좌석의 `gemini` → `agy`, Claude 좌석의 `claude` → `agy · Claude 모델`) → ② 다른 좌석의 CLI(발언 순서대로)입니다. agy 는 모델 묶음(Gemini / Claude·GPT)별로 한도를 따로 셉니다.
+   - **시작 전 확인:** 발주할 때 `agy usage` 로 남은 한도를 먼저 조회해, 이미 바닥난 묶음(예: Gemini 5시간 한도 0%)은 첫 턴부터 건너뛰고 누가 대신 맡는지 채팅에 알립니다.
 2. 한도에 걸린 CLI 는 오류 문구의 재설정 시각(예: `resets 11:40pm`, `try again in 25 minutes`)까지 제외됩니다. 시각을 읽지 못하면 `limits.quotaCooldownMin`(기본 30분) 동안 제외합니다. 그동안 그 좌석의 턴은 계속 백업 CLI 가 맡고, 시각이 지나면 원래 CLI 로 돌아갑니다.
 3. 좌석(역할)은 그대로 유지되고, 채팅에는 `⛽ Gemini CLI(agy) 백업` 처럼 누가 이어받았는지 표시됩니다. 왼쪽 팀 패널에는 한도가 풀리는 시각이 나옵니다.
 4. 모든 CLI 가 한도에 걸리면 그 턴은 건너뛰고, 가장 빠른 재설정 시각을 채팅에 알립니다.
@@ -155,6 +159,8 @@ CLI 마다 다른 출력(ANSI 색상, 스피너, 진행 표시줄)은 파서가 
 - **샌드박스.** CLI 는 워크스페이스를 작업 디렉토리로 실행되고, 오케스트레이터가 기록하는 `[FILE_EDIT]` 와 파일 조회 API 는 워크스페이스 밖·`.agency/`·`.git/` 경로를 거부합니다. 다만 `full` 프로필에서 CLI 가 자체 도구로 하는 행동까지 OS 수준에서 막지는 못합니다 — 그 경계는 각 CLI 의 샌드박스와 프롬프트 지시에 의존합니다.
 - **파일 락.** 토론·리뷰 단계에서는 파일 쓰기가 무시되고, 작업 단계에서는 분담표의 `files` 단위로 락을 걸어(`.agency/locks/`) 같은 파일을 두 세션이 동시에 수정하지 못하게 합니다. 대상 파일이 없는 Task 와 Phase 3 의 수정 턴은 워크스페이스 전체 락으로 단독 실행합니다. 에이전트형 CLI 가 자체 도구로 하는 쓰기까지 락이 강제하지는 못하므로, 대상 파일 밖은 수정하지 말라는 지시를 프롬프트로 함께 줍니다.
 - **한글 경로.** Google Drive 같은 동기화 폴더는 한글 경로를 NFD(자모 분리형)로 돌려줘 CLI 의 권한 검사가 워크스페이스 안의 파일을 "밖"으로 오판할 수 있습니다. 이를 막기 위해 `addDirFlag` 가 있는 CLI(`claude`, `agy`)에는 작업 폴더를 NFC·NFD 두 형태로 추가 허용합니다.
+- **감시 제외.** 빌드 산출물·의존성 폴더(`target/`, `node_modules/`, `.venv/`, `dist/`, `build/` 등)와 작업 폴더의 `.gitignore` 규칙에 걸리는 경로는 파일 감시·파일 트리에서 뺍니다. macOS·Windows 에서는 폴더 전체를 핸들 하나로 감시합니다 (파일마다 핸들을 열면 Rust `target/` 같은 큰 폴더에서 핸들이 바닥나 CLI 를 실행하지 못합니다 — `spawn EBADF`).
+- **즉시 중단.** 에이전트가 한 명도 응답하지 못하거나(로그인·설치 문제) 프로세스를 만들 수 없는 시스템 오류가 나면, 빈 계획으로 다음 단계로 넘어가지 않고 원인과 함께 바로 실패로 끝냅니다.
 - **무한 루프 방지.** 토론 라운드·수정 루프·턴당 제한 시간(기본 15분)이 모두 상한을 가집니다.
 - **로컬 전용.** 서버는 `127.0.0.1` 에만 바인딩하고, 브라우저의 교차 출처 요청(Origin 이 localhost 가 아닌 요청, JSON 이 아닌 POST)을 거부합니다.
 
@@ -178,6 +184,8 @@ CLI 마다 다른 출력(ANSI 색상, 스피너, 진행 표시줄)은 파서가 
 | `limits.sessionsPerAgent` | `2` | 한 모델이 동시에 여는 CLI 세션 수 |
 | `limits.retries` | `1` | 일반 실패 시 재시도 횟수 (한도 도달은 재시도 대신 즉시 백업) |
 | `limits.quotaCooldownMin` | `30` | 한도 재설정 시각을 모를 때 그 CLI 를 제외하는 시간(분) |
+| `agyModels` | `{ "claude": "auto", "gpt": "auto" }` | 좌석마다 agy 로 같은 회사 모델을 돌리는 백업 후보. `"auto"` = `agy models` 에서 자동 선택, 모델 ID 지정, `false` = 끔 |
+| `briefAgent` | (Claude 좌석) | 발주 전 기획 대화를 맡을 좌석 ID |
 | `agents.<id>.candidates` | — | 좌석별 CLI 후보 목록. 앞에서부터 PATH 에 있는 첫 번째를 사용하고, 나머지 설치된 후보는 한도 백업용 |
 
 CLI 후보 한 항목의 형식:
@@ -211,6 +219,8 @@ server/
   blackboard.js    .agency/ 읽기·쓰기
   locks.js         파일 락 매니저
   watcher.js       파일 감시 + Diff
+  ignore.js        감시 제외 규칙 (빌드 산출물 폴더 + .gitignore)
+  agy.js           Antigravity CLI 모델 목록·모델 선택·남은 한도 조회
   paths.js         워크스페이스 경로 검증
   mock.js          데모/테스트용 mock 에이전트
   doctor.js        환경 점검

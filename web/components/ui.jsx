@@ -174,6 +174,7 @@ export const MODE_LABEL = {
   review: '리뷰',
   fix: '수정',
   report: '보고서',
+  brief: '기획 대화',
 };
 
 export const STATUS_STYLE = {

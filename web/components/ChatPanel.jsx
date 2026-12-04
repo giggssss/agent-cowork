@@ -1,8 +1,8 @@
 'use client';
 
 // 실시간 협업 채팅방 — 에이전트 발언, 스트리밍 중인 턴, 파일 변경, 입력창
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { agentColor } from '../lib/useAgency';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { agentColor, httpBase } from '../lib/useAgency';
 import { Avatar, DiffView, Elapsed, Markdown, MODE_LABEL, StatusBadge, WorkspaceLocation, clock } from './ui';
 
 /** 대행/백업/세션 표시 배지 */
@@ -80,9 +80,36 @@ const BLOCK_FRAME = {
   plan: { label: '역할 분담안', cls: 'border-user/30 bg-user/5', labelCls: 'text-user' },
   review: { label: '리뷰', cls: 'border-warn/30 bg-warn/5', labelCls: 'text-warn' },
   report: { label: '최종 보고서', cls: 'border-ok/30 bg-ok/5', labelCls: 'text-ok' },
+  goal: { label: '📝 발주서 초안', cls: 'border-user/40 bg-user/5', labelCls: 'text-user' },
 };
 
-function Block({ block, names, onOpenFile }) {
+/** 기획 대화에서 나온 발주서 초안 — 그대로 발주하거나, 새 폴더에서 시작하거나, 입력창에서 고쳐 쓴다 */
+function GoalActions({ text, actions }) {
+  if (!actions) return null;
+  const { busy, onSend, onEdit } = actions;
+  const btn = 'rounded-md px-2.5 py-1 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50';
+  return (
+    <div className="mt-2.5 flex flex-wrap gap-2">
+      <button type="button" disabled={busy} onClick={() => onSend(`/goal ${text}`)} className={`${btn} bg-ink text-bg hover:bg-white`}>
+        ▶ 이 목표로 발주
+      </button>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => onSend(`/new ${text}`)}
+        className={`${btn} border border-line-strong text-ink hover:bg-hover`}
+        title="결과물이 섞이지 않게 새 프로젝트 폴더를 만들어 거기서 시작합니다"
+      >
+        📂 새 폴더에서 발주
+      </button>
+      <button type="button" onClick={() => onEdit(`/goal ${text}`)} className={`${btn} text-ink-2 hover:text-ink`}>
+        ✏ 고쳐서 발주
+      </button>
+    </div>
+  );
+}
+
+function Block({ block, names, onOpenFile, goalActions }) {
   if (block.type === 'file_edit') {
     return (
       <button
@@ -110,11 +137,12 @@ function Block({ block, names, onOpenFile }) {
     <div className={`rounded-lg border px-3 py-2 ${frame.cls}`}>
       <div className={`mb-1 text-[11px] font-semibold tracking-wide ${frame.labelCls}`}>{frame.label}</div>
       {block.type === 'plan' ? <PlanCard text={block.text} names={names} /> : <Markdown>{block.text}</Markdown>}
+      {block.type === 'goal' && <GoalActions text={block.text.replace(/^```\w*\n?|\n?```$/g, '').trim()} actions={goalActions} />}
     </div>
   );
 }
 
-function AgentMessage({ msg, names, onOpenFile }) {
+function AgentMessage({ msg, names, onOpenFile, goalActions }) {
   const color = agentColor(msg.agent);
   return (
     <article className="flex gap-3 px-4 py-2.5 hover:bg-white/[0.02]">
@@ -135,7 +163,7 @@ function AgentMessage({ msg, names, onOpenFile }) {
         </header>
         <div className="space-y-2">
           {(msg.blocks || []).map((b, i) => (
-            <Block key={i} block={b} names={names} onOpenFile={onOpenFile} />
+            <Block key={i} block={b} names={names} onOpenFile={onOpenFile} goalActions={goalActions} />
           ))}
           {msg.status && <StatusBadge status={msg.status} />}
         </div>
@@ -226,6 +254,7 @@ function UserMessage({ msg }) {
         <header className="mb-1 flex items-center gap-2">
           <span className="font-semibold text-user">발주자 (나)</span>
           {msg.isGoal && <span className="rounded bg-user/15 px-1.5 text-[10px] font-semibold text-user">발주</span>}
+          {msg.brief && <span className="rounded border border-line-strong px-1.5 text-[10px] text-ink-3">기획 대화</span>}
           <time className="text-[11px] tabular-nums text-ink-3">{clock(msg.ts)}</time>
         </header>
         <p className="whitespace-pre-wrap">{msg.text}</p>
@@ -284,6 +313,10 @@ function Welcome({ meta, onPick, disabled }) {
           역할을 나누고, 워크스페이스에 파일을 만들고, 서로의 결과물을 리뷰해 합의에 이를 때까지 일합니다. 진행 중 언제든 메시지를 보내
           끼어들 수 있습니다.
         </p>
+        <p className="mt-2 text-ink-2">
+          아직 무엇을 만들지 정하지 않았다면 <b className="text-ink">그냥 말을 걸어 보세요.</b> 기획 담당이 질문하며 요구사항을 정리해 발주서
+          초안을 만들어 드리고, 버튼 하나로 발주할 수 있습니다.
+        </p>
       </div>
       <div className="w-full">
         <p className="mb-2 text-xs font-semibold text-ink-3">예시로 시작하기</p>
@@ -311,7 +344,7 @@ function Welcome({ meta, onPick, disabled }) {
   );
 }
 
-function Composer({ busy, paused, connected, onSend, draft, setDraft, finished, onNewProject }) {
+function Composer({ busy, paused, connected, onSend, draft, setDraft, finished, onNewProject, goalDraft, briefing }) {
   const ref = useRef(null);
   useLayoutEffect(() => {
     const el = ref.current;
@@ -328,11 +361,26 @@ function Composer({ busy, paused, connected, onSend, draft, setDraft, finished, 
   const isCommand = draft.trimStart().startsWith('/');
   const placeholder = busy
     ? '팀 대화에 끼어들기… (다음 턴부터 모든 에이전트에게 최우선 지시로 전달됩니다)'
-    : '/goal 만들고 싶은 프로젝트를 설명하세요';
+    : '무엇을 만들고 싶은지 편하게 말해 보세요 — 기획 담당과 대화하며 목표를 정리합니다 (바로 발주: /goal 목표)';
 
   return (
     <div className="border-t border-line bg-panel px-4 pt-3 pb-3">
-      {finished && onNewProject && (
+      {!busy && goalDraft && (
+        <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-user/40 bg-user/5 px-3 py-2 text-xs text-ink-2">
+          <span className="min-w-0 flex-1 truncate" title={goalDraft}>
+            📝 <b className="text-ink">발주서 초안</b> · {goalDraft.split('\n')[0]}
+          </span>
+          <button
+            type="button"
+            disabled={!connected}
+            onClick={() => onSend('/goal')}
+            className="shrink-0 rounded-md bg-ink px-2.5 py-1 text-xs font-semibold text-bg hover:bg-white disabled:opacity-50"
+          >
+            ▶ 이 목표로 발주
+          </button>
+        </div>
+      )}
+      {finished && onNewProject && !goalDraft && (
         <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-line bg-raised/50 px-3 py-2 text-xs text-ink-2">
           <span className="min-w-0 flex-1">
             이 프로젝트는 끝났습니다. 다른 걸 만들려면 새 프로젝트를 시작하세요. 같은 폴더에서 이어 하려면 <code className="font-mono text-user">/goal</code>.
@@ -377,9 +425,95 @@ function Composer({ busy, paused, connected, onSend, draft, setDraft, finished, 
       <p className="mt-1.5 flex flex-wrap gap-x-3 text-[11px] text-ink-3">
         <span>Enter 전송 · Shift+Enter 줄바꿈</span>
         <span>
-          {busy ? (paused ? '/resume 재개 · /stop 중단' : '/pause 일시정지 · /stop 중단') : '/goal 이 폴더에서 발주 · /new 새 폴더에서 시작 · /help 도움말'}
+          {busy
+            ? paused
+              ? '/resume 재개 · /stop 중단'
+              : '/pause 일시정지 · /stop 중단'
+            : briefing
+              ? '기획 담당이 답하는 중… · /stop 답변 중단'
+              : '채팅으로 목표 정리 · /goal 이 폴더에서 발주 · /new 새 폴더에서 시작 · /help 도움말'}
         </span>
       </p>
+    </div>
+  );
+}
+
+const RUN_STATUS = {
+  completed: { label: '납품 완료', cls: 'text-ok' },
+  unresolved: { label: '미합의 종료', cls: 'text-warn' },
+  failed: { label: '실패', cls: 'text-bad' },
+  stopped: { label: '중단됨', cls: 'text-ink-3' },
+  interrupted: { label: '중단됨', cls: 'text-ink-3' },
+  running: { label: '진행 중', cls: 'text-warn' },
+};
+const when = (ts) =>
+  ts ? new Date(ts).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+
+/** 이전 실행 기록 — 새 목표를 발주하면 그 전 대화는 .agency/runs/ 에 보관된다 */
+function RunHistoryBar({ runs, viewing, onOpenRun, onBack, onRefresh }) {
+  const [open, setOpen] = useState(false);
+  const goalOf = (r) => (r.goal || '(목표 없음)').split('\n')[0];
+  return (
+    <div className="relative flex items-center gap-2 border-b border-line bg-panel/60 px-4 py-1.5 text-xs">
+      {viewing ? (
+        <>
+          <span className="min-w-0 flex-1 truncate text-ink-2">
+            📜 <b className="text-ink">이전 실행 기록</b> (읽기 전용) · {goalOf({ goal: viewing.state?.goal || viewing.messages.find((m) => m.isGoal)?.text?.replace(/^\/goal\s*/, '') })}
+            {viewing.state?.startedAt ? ` · ${when(Date.parse(viewing.state.startedAt))}` : ''}
+          </span>
+          <button type="button" onClick={onBack} className="shrink-0 rounded-md bg-ink px-2 py-0.5 font-semibold text-bg hover:bg-white">
+            ← 현재 대화로
+          </button>
+        </>
+      ) : (
+        <span className="min-w-0 flex-1 truncate text-ink-3">새 목표를 발주해도 이전 대화는 실행 기록에 보관됩니다</span>
+      )}
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => {
+          setOpen((v) => !v);
+          onRefresh();
+        }}
+        className="shrink-0 rounded-md border border-line-strong px-2 py-0.5 text-ink-2 hover:bg-hover hover:text-ink"
+      >
+        📜 실행 기록 {runs.length}
+      </button>
+      {open && (
+        <>
+          <button type="button" aria-label="닫기" className="fixed inset-0 z-10 cursor-default" onClick={() => setOpen(false)} />
+          <div className="absolute top-full right-4 z-20 mt-1 max-h-[60vh] w-[min(420px,calc(100vw-2rem))] overflow-y-auto rounded-lg border border-line-strong bg-raised p-1 shadow-xl">
+            {runs.length === 0 ? (
+              <p className="px-3 py-2 text-ink-3">아직 보관된 실행이 없습니다.</p>
+            ) : (
+              <ul>
+                {runs.map((r) => {
+                  const st = RUN_STATUS[r.status] || { label: r.status || '기록', cls: 'text-ink-3' };
+                  return (
+                    <li key={r.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpen(false);
+                          onOpenRun(r.id);
+                        }}
+                        className={`w-full rounded-md px-3 py-2 text-left hover:bg-hover ${viewing?.id === r.id ? 'bg-hover' : ''}`}
+                      >
+                        <span className="line-clamp-2 text-[13px] text-ink">{goalOf(r)}</span>
+                        <span className="mt-0.5 flex gap-2 text-[11px] text-ink-3">
+                          <span>{when(r.startedAt)}</span>
+                          <span className={st.cls}>{st.label}</span>
+                          <span>메시지 {r.messages}개</span>
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -390,8 +524,40 @@ export default function ChatPanel({ agency, names, onOpenFile, onNewProject }) {
   const scrollRef = useRef(null);
   const stick = useRef(true);
   const [unseen, setUnseen] = useState(false);
-  const liveTurns = Object.values(live);
   const busy = state?.status === 'running' || state?.status === 'paused';
+
+  // 이전 실행 기록 보기
+  const [runs, setRuns] = useState([]);
+  const [viewing, setViewing] = useState(null);
+  const loadRuns = useCallback(async () => {
+    try {
+      const r = await fetch(`${httpBase()}/api/runs`);
+      if (r.ok) setRuns((await r.json()).runs || []);
+    } catch {
+      /* 서버 연결 끊김 */
+    }
+  }, []);
+  useEffect(() => {
+    loadRuns();
+    setViewing(null);
+  }, [state?.runId, meta?.workspace, loadRuns]);
+  const openRun = async (id) => {
+    const r = await fetch(`${httpBase()}/api/runs/${encodeURIComponent(id)}`);
+    if (!r.ok) return;
+    setViewing(await r.json());
+    requestAnimationFrame(() => {
+      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+      stick.current = false;
+    });
+  };
+  const back = () => {
+    setViewing(null);
+    stick.current = true;
+  };
+
+  const liveTurns = viewing ? [] : Object.values(live);
+  const shown = viewing ? viewing.messages : messages;
+  const goalActions = { busy, onSend: send, onEdit: (t) => setDraft(t) };
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -404,7 +570,7 @@ export default function ChatPanel({ agency, names, onOpenFile, onNewProject }) {
     if (!el) return;
     if (stick.current) el.scrollTop = el.scrollHeight;
     else setUnseen(true);
-  }, [messages.length, liveTurns.length, liveSize]);
+  }, [shown.length, liveTurns.length, liveSize]);
 
   const toBottom = () => {
     const el = scrollRef.current;
@@ -415,13 +581,16 @@ export default function ChatPanel({ agency, names, onOpenFile, onNewProject }) {
 
   return (
     <section className="relative flex min-h-0 min-w-0 flex-1 flex-col" aria-label="팀 채팅">
+      {(runs.length > 0 || viewing) && (
+        <RunHistoryBar runs={runs} viewing={viewing} onOpenRun={openRun} onBack={back} onRefresh={loadRuns} />
+      )}
       <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto py-2">
-        {messages.length === 0 && liveTurns.length === 0 ? (
+        {shown.length === 0 && liveTurns.length === 0 ? (
           <Welcome meta={meta} disabled={!connected} onPick={(t) => setDraft(t)} />
         ) : (
           <>
-            {messages.map((m) => {
-              if (m.kind === 'agent') return <AgentMessage key={m.id} msg={m} names={names} onOpenFile={onOpenFile} />;
+            {shown.map((m) => {
+              if (m.kind === 'agent') return <AgentMessage key={m.id} msg={m} names={names} onOpenFile={onOpenFile} goalActions={goalActions} />;
               if (m.kind === 'file') return <FileMessage key={m.id} msg={m} names={names} onOpenFile={onOpenFile} />;
               if (m.kind === 'user') return <UserMessage key={m.id} msg={m} />;
               return <SystemMessage key={m.id} msg={m} meta={meta} />;
@@ -429,7 +598,7 @@ export default function ChatPanel({ agency, names, onOpenFile, onNewProject }) {
             {liveTurns.map((t) => (
               <LiveTurn key={t.turnId} turn={t} names={names} />
             ))}
-            {state?.status === 'paused' && liveTurns.length === 0 && (
+            {!viewing && state?.status === 'paused' && liveTurns.length === 0 && (
               <p className="px-4 py-3 pl-[60px] text-[13px] text-warn">⏸ 일시정지됨 — 입력창에 /resume 을 보내면 이어서 진행합니다.</p>
             )}
           </>
@@ -453,6 +622,8 @@ export default function ChatPanel({ agency, names, onOpenFile, onNewProject }) {
         setDraft={setDraft}
         finished={['completed', 'unresolved', 'failed', 'stopped', 'interrupted'].includes(state?.status)}
         onNewProject={onNewProject}
+        goalDraft={state?.goalDraft || null}
+        briefing={Object.values(live).some((t) => t.mode === 'brief')}
       />
     </section>
   );
