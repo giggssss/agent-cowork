@@ -1,6 +1,7 @@
 // 프롬프트 빌더 — Blackboard 의 공유 컨텍스트 + 단계별 지시문을 조립한다.
 // 역할은 하드코딩하지 않는다: 에이전트가 목표를 보고 스스로 맡을 파트를 제안·합의한다.
 import fs from 'node:fs';
+import { readLocalFile } from './offload.js';
 import path from 'node:path';
 
 const PLAN_SCHEMA = `{
@@ -63,7 +64,7 @@ export function workspaceSnapshot(workspace, tree, { withContents = false, maxCh
     if (f.size > 200000) continue;
     let content;
     try {
-      content = fs.readFileSync(path.join(workspace, f.path), 'utf8');
+      content = readLocalFile(path.join(workspace, f.path), 'utf8');
     } catch {
       continue;
     }

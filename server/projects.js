@@ -5,6 +5,7 @@
 //   사용자가 고른 아무 폴더                  "작업 폴더 직접 지정" / "기존 폴더 열기"
 //   <stateDir>/settings.json                기본 위치·마지막 프로젝트·최근 폴더 목록 기억
 import fs from 'node:fs';
+import { readLocalFile } from './offload.js';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -199,7 +200,7 @@ const same = (a, b) => path.resolve(a).normalize('NFC') === path.resolve(b).norm
 export function describeProject(dir, { defaultWorkspace } = {}) {
   let state = null;
   try {
-    state = JSON.parse(fs.readFileSync(path.join(dir, AGENCY_DIR, 'state.json'), 'utf8'));
+    state = JSON.parse(readLocalFile(path.join(dir, AGENCY_DIR, 'state.json'), 'utf8'));
   } catch {
     /* 아직 발주하지 않은 폴더 */
   }

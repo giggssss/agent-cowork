@@ -235,3 +235,14 @@ test('WorkspaceWatcher: 제외 폴더 안의 변경은 무시하고, 나머지�
     await w.stop();
   }
 });
+
+test('isOffloaded: 크기는 있는데 디스크 블록이 0 인 파일(클라우드 자리표시자)만 걸러낸다', async () => {
+  const { isOffloaded, readLocalFile } = await import('../server/offload.js');
+  const dir = tmp('ta-off-');
+  const f = path.join(dir, 'a.txt');
+  fs.writeFileSync(f, 'hello');
+  assert.equal(isOffloaded(f), false);
+  assert.equal(isOffloaded(path.join(dir, 'none')), false);
+  assert.equal(isOffloaded(f, 'linux'), false);
+  assert.equal(readLocalFile(f, 'utf8'), 'hello');
+});

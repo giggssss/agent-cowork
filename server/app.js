@@ -1,5 +1,6 @@
 // HTTP + WebSocket 서버 조립. index.js(실행 진입점)와 테스트가 함께 사용한다.
 import fs from 'node:fs';
+import { readLocalFile } from './offload.js';
 import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -325,7 +326,7 @@ export async function createApp(
       const stat = fs.statSync(abs);
       if (!stat.isFile()) throw new Error('파일이 아닙니다');
       if (stat.size > 1024 * 1024) return res.json({ path: rel, size: stat.size, tooLarge: true, content: null });
-      const buf = fs.readFileSync(abs);
+      const buf = readLocalFile(abs);
       if (buf.subarray(0, 8000).includes(0)) return res.json({ path: rel, size: stat.size, binary: true, content: null });
       res.json({ path: rel, size: stat.size, mtime: stat.mtimeMs, content: buf.toString('utf8') });
     } catch (e) {

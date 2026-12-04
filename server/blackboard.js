@@ -9,6 +9,7 @@
 //   locks/            파일 락
 //   runs/<runId>/     이전 /goal 실행의 보관본
 import fs from 'node:fs';
+import { readLocalFile } from './offload.js';
 import path from 'node:path';
 import { AGENCY_DIR } from './paths.js';
 import { elideFileEdits } from './protocol.js';
@@ -58,8 +59,14 @@ export class Blackboard {
     fs.mkdirSync(this.locksDir, { recursive: true });
     this.messages = [];
     const log = this.file('messages.jsonl');
-    if (fs.existsSync(log)) {
-      for (const line of fs.readFileSync(log, 'utf8').split('\n')) {
+    let text = '';
+    try {
+      text = fs.existsSync(log) ? readLocalFile(log, 'utf8') : '';
+    } catch (e) {
+      console.warn(`[blackboard] ${e.message}`); // 클라우드에만 있는 대화 기록 — 서버가 멈추지 않도록 비워 두고 시작
+    }
+    {
+      for (const line of text.split('\n')) {
         if (!line.trim()) continue;
         try {
           this.messages.push(JSON.parse(line));
@@ -73,7 +80,7 @@ export class Blackboard {
 
   #readJson(name) {
     try {
-      return JSON.parse(fs.readFileSync(this.file(name), 'utf8'));
+      return JSON.parse(readLocalFile(this.file(name), 'utf8'));
     } catch {
       return null;
     }
@@ -106,7 +113,7 @@ export class Blackboard {
   }
   readReport() {
     try {
-      return fs.readFileSync(this.file('report.md'), 'utf8');
+      return readLocalFile(this.file('report.md'), 'utf8');
     } catch {
       return null;
     }
@@ -170,7 +177,7 @@ export class Blackboard {
       const dir = path.join(root, id);
       const read = (f) => {
         try {
-          return fs.readFileSync(path.join(dir, f), 'utf8');
+          return readLocalFile(path.join(dir, f), 'utf8');
         } catch {
           return null;
         }
@@ -220,7 +227,7 @@ export class Blackboard {
     if (!fs.existsSync(dir)) return null;
     const read = (f) => {
       try {
-        return fs.readFileSync(path.join(dir, f), 'utf8');
+        return readLocalFile(path.join(dir, f), 'utf8');
       } catch {
         return null;
       }

@@ -1,5 +1,6 @@
 // 워크스페이스 파일 감시자 — 변경을 감지해 Diff 를 계산하고 이벤트로 내보낸다.
 import fs from 'node:fs';
+import { readLocalFile } from './offload.js';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import chokidar from 'chokidar';
@@ -28,7 +29,7 @@ function readText(abs) {
   try {
     const stat = fs.statSync(abs);
     if (!stat.isFile() || stat.size > MAX_TEXT_BYTES) return null;
-    const buf = fs.readFileSync(abs);
+    const buf = readLocalFile(abs);
     return isBinary(buf) ? null : buf.toString('utf8');
   } catch {
     return null;
